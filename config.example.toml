@@ -1,0 +1,10 @@
+# Contoh ini memakai OpenRouter. Ganti base_url dan model_id sesuai
+# endpoint API kompatibel OpenAI yang disediakan oleh 9Router Anda.
+# Salin ke config.toml setelah endpoint yang benar dikonfirmasi.
+# Jangan simpan API key di file konfigurasi atau riwayat.
+
+[model]
+base_url = "https://openrouter.ai/api/v1"
+model_id = ""
+
+# Atur AXON_API_KEY di environment Windows; jangan isi di sini.

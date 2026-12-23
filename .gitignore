@@ -1,0 +1,7 @@
+/target/
+/.vibe/
+/config.toml
+/logs/
+.env
+.env.*
+!.env.example

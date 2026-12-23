@@ -1,0 +1,8 @@
+[package]
+name = "axon"
+version = "0.1.0"
+edition = "2021"
+description = "Asisten desktop Windows untuk menjalankan tugas melalui bahasa alami."
+
+[dependencies]
+uiautomation = "=0.25.1"
