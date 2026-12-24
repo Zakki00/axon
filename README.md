@@ -42,9 +42,28 @@ Nama elemen UI seperti tombol tab baru dapat bergantung pada bahasa dan versi
 Windows/Notepad. Contoh itu adalah latihan, bukan fitur yang dijamin berfungsi
 di semua konfigurasi.
 
-## Konfigurasi
+## Contoh permintaan model lewat 9Router
 
-`config.example.toml` adalah contoh konfigurasi lokal, bukan kredensial yang
-siap digunakan. Jangan commit `config.toml`, `.env`, API key, atau data pribadi.
-Tahap integrasi model 9Router belum diterapkan; alamat endpoint dan ID model
-perlu ditetapkan sebelum membuat permintaan API.
+Contoh ini membaca satu perintah dari terminal dan mengirimkannya ke API
+chat-completions yang kompatibel dengan OpenAI. Pastikan 9Router berjalan di
+komputer sebelum memakainya:
+
+```powershell
+$env:AXON_API_KEY = "<API key 9Router>"
+cargo run --example tanya
+```
+
+Ganti nilai placeholder dengan API key di terminal lokal; jangan commit atau
+mengirimkan key melalui chat. Secara default, contoh memakai
+`http://localhost:20128/v1` dan model `kgw/openai/gpt-6-luna`. Jika perlu
+mengganti endpoint atau model untuk terminal yang aktif:
+
+```powershell
+$env:AXON_BASE_URL = "http://localhost:20128/v1"
+$env:AXON_MODEL = "kc/openai/gpt-6-luna"
+cargo run --example tanya
+```
+
+Sambungan langsung ke 9Router belum teruji; pastikan URL, port, model, dan
+kredensial sesuai konfigurasi 9Router-mu. Jangan commit `config.toml`, `.env`,
+API key, atau data pribadi.
