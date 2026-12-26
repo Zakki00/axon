@@ -41,6 +41,50 @@ struct Kotak {
     bawah: i32,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct Waktu {
+    tahun: u16,
+    bulan: u16,
+    hari_minggu: u16,
+    tanggal: u16,
+    jam: u16,
+    menit: u16,
+    detik: u16,
+    milidetik: u16,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetLocalTime(waktu: *mut Waktu);
+}
+
+// Menambah satu baris ke logs/riwayat.log. API key tidak pernah dicatat.
+fn catat(pesan: &str) {
+    let mut w = Waktu::default();
+    unsafe { GetLocalTime(&mut w) };
+    let baris = format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} {}",
+        w.tahun,
+        w.bulan,
+        w.tanggal,
+        w.jam,
+        w.menit,
+        w.detik,
+        pesan.replace('\n', " ")
+    );
+    let hasil = std::fs::create_dir_all("logs").and_then(|_| {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("logs/riwayat.log")?;
+        writeln!(file, "{baris}")
+    });
+    if let Err(e) = hasil {
+        println!("Riwayat tidak tersimpan: {e}");
+    }
+}
+
 #[link(name = "user32")]
 unsafe extern "system" {
     fn GetAsyncKeyState(tombol: i32) -> i16;
@@ -401,6 +445,7 @@ fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
 
         let aksi = tanya_model(&pesan)?;
         println!("Langkah {langkah}: {aksi}");
+        catat(&format!("LANGKAH {langkah}: {aksi}"));
         let pilih = || {
             let nomor = aksi["nomor"].as_u64().unwrap_or(0) as usize;
             nomor.checked_sub(1).and_then(|i| elemen.get(i))
@@ -488,6 +533,7 @@ fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
             Err(e) => {
                 gagal += 1;
                 println!("Gagal: {e}");
+                catat(&format!("GAGAL: {e}"));
                 if gagal >= 3 {
                     return Err("Tiga kali gagal berturut-turut, berhenti.".into());
                 }
@@ -503,7 +549,7 @@ fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
 fn main() -> Hasil<()> {
     pantau_esc();
     let mut sesi = Sesi::default();
-    println!("Axon v10 siap. Tekan Esc untuk berhenti.");
+    println!("Axon v11 siap. Tekan Esc untuk berhenti.");
     loop {
         print!("> ");
         io::stdout().flush()?;
@@ -515,8 +561,13 @@ fn main() -> Hasil<()> {
             "keluar" => break,
             "" => continue,
             tugas => {
-                if let Err(e) = kerjakan(tugas, &mut sesi) {
-                    println!("Gagal: {e}");
+                catat(&format!("TUGAS: {tugas}"));
+                match kerjakan(tugas, &mut sesi) {
+                    Ok(()) => catat("AKHIR: tugas berakhir"),
+                    Err(e) => {
+                        println!("Gagal: {e}");
+                        catat(&format!("AKHIR GAGAL: {e}"));
+                    }
                 }
             }
         }
