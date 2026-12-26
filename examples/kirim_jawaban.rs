@@ -1,0 +1,232 @@
+// Tahap 4-5: salin jawaban ChatGPT, tempel ke chat WhatsApp, kirim setelah disetujui.
+use std::{env, error::Error, io, io::Write, thread, time::Duration};
+use uiautomation::patterns::UIInvokePattern;
+use uiautomation::types::{ControlType, Handle};
+use uiautomation::{UIAutomation, UIElement};
+
+#[path = "../src/kursor.rs"]
+mod kursor;
+
+type Hasil<T> = Result<T, Box<dyn Error>>;
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetCursorPos(titik: *mut [i32; 2]) -> i32;
+    fn SetCursorPos(x: i32, y: i32) -> i32;
+    fn SetProcessDPIAware() -> i32;
+    fn OpenClipboard(jendela: isize) -> i32;
+    fn EmptyClipboard() -> i32;
+    fn CloseClipboard() -> i32;
+    fn GetClipboardData(format: u32) -> isize;
+    fn GetForegroundWindow() -> isize;
+}
+
+fn jeda(milidetik: u64) {
+    thread::sleep(Duration::from_millis(milidetik));
+}
+
+// Kursor ungu meluncur ke elemen. Mouse asli dipakai hanya kalau terpaksa,
+// lalu dikembalikan ke posisi semula.
+fn tekan(elemen: &UIElement, klik_kanan: bool) -> Hasil<()> {
+    if !klik_kanan {
+        if let Ok(pola) = elemen.get_pattern::<UIInvokePattern>() {
+            let k = elemen.get_bounding_rectangle()?;
+            kursor::gerak(
+                (k.get_left() + k.get_right()) / 2,
+                (k.get_top() + k.get_bottom()) / 2,
+            );
+            kursor::klik();
+            pola.invoke()?;
+            return Ok(());
+        }
+    }
+    let mut asal = [0i32; 2];
+    unsafe { GetCursorPos(&mut asal) };
+    let hasil = if klik_kanan {
+        elemen.right_click()
+    } else {
+        elemen.click()
+    };
+    jeda(40);
+    unsafe { SetCursorPos(asal[0], asal[1]) };
+    Ok(hasil?)
+}
+
+fn cari(auto: &UIAutomation, induk: &UIElement, jenis: ControlType) -> Vec<UIElement> {
+    auto.create_matcher()
+        .from(induk.clone())
+        .control_type(jenis)
+        .depth(40) // elemen WhatsApp letaknya dalam
+        .timeout(3000)
+        .find_all()
+        .unwrap_or_default()
+}
+
+// Kolom pesan bernama "Type a message to <nama>", jadi bisa dipakai mengecek penerima.
+fn kolom_pesan(auto: &UIAutomation, wa: &UIElement, nama: &str) -> bool {
+    cari(auto, wa, ControlType::Edit).iter().any(|e| {
+        let label = e.get_name().unwrap_or_default().to_lowercase();
+        label.starts_with("type a message to") && label.contains(nama)
+    })
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GlobalLock(memori: isize) -> *const u16;
+    fn GlobalUnlock(memori: isize) -> i32;
+}
+
+fn kosongkan_clipboard() {
+    unsafe {
+        if OpenClipboard(0) != 0 {
+            EmptyClipboard();
+            CloseClipboard();
+        }
+    }
+}
+
+// Membaca teks di clipboard (13 = CF_UNICODETEXT).
+fn teks_clipboard() -> Option<String> {
+    unsafe {
+        if OpenClipboard(0) == 0 {
+            return None;
+        }
+        let mut hasil = None;
+        let memori = GetClipboardData(13);
+        if memori != 0 {
+            let awal = GlobalLock(memori);
+            if !awal.is_null() {
+                let mut panjang = 0;
+                while *awal.add(panjang) != 0 {
+                    panjang += 1;
+                }
+                let isi = std::slice::from_raw_parts(awal, panjang);
+                hasil = Some(String::from_utf16_lossy(isi));
+                GlobalUnlock(memori);
+            }
+        }
+        CloseClipboard();
+        hasil
+    }
+}
+
+fn jendela(auto: &UIAutomation, judul: &str) -> Hasil<UIElement> {
+    auto.create_matcher()
+        .contains_name(judul)
+        .depth(2)
+        .timeout(3000)
+        .find_first()
+        .map_err(|_| format!("{judul} belum terbuka.").into())
+}
+
+// Apakah jendela terdepan memang aplikasi tujuan? Dicek dari judulnya,
+// karena handle jendela aplikasi Store bisa berbeda dari yang ditemukan UIA.
+fn di_depan(auto: &UIAutomation, judul: &str) -> bool {
+    let hwnd = unsafe { GetForegroundWindow() };
+    auto.element_from_handle(Handle::from(hwnd))
+        .and_then(|j| j.get_name())
+        .map(|nama| nama.contains(judul))
+        .unwrap_or(false)
+}
+
+// Pengaman fokus: tombol keyboard hanya dikirim kalau jendela tujuan ada di depan.
+fn ketik_aman(auto: &UIAutomation, judul: &str, kolom: &UIElement, tombol: &str) -> Hasil<()> {
+    for percobaan in 0..30 {
+        let _ = kolom.set_focus();
+        jeda(200);
+        if di_depan(auto, judul) {
+            kolom.send_keys(tombol, 20)?;
+            return Ok(());
+        }
+        if percobaan == 0 {
+            // Klik kolomnya sekali supaya jendelanya maju ke depan.
+            tekan(kolom, false)?;
+            jeda(300);
+        } else {
+            println!("Klik jendela {judul} supaya Axon bisa lanjut...");
+            jeda(1000);
+        }
+    }
+    Err("Jendela tujuan tidak aktif. Tidak ada yang diketik.".into())
+}
+
+// Menunggu tombol salin jawaban, yang baru muncul setelah ChatGPT selesai menulis.
+fn tombol_salin(auto: &UIAutomation, gpt: &UIElement) -> Hasil<UIElement> {
+    for _ in 0..30 {
+        let tombol = cari(auto, gpt, ControlType::Button);
+        if let Some(t) = tombol.iter().rev().find(|e| {
+            matches!(
+                e.get_name().unwrap_or_default().as_str(),
+                "Copy" | "Copy response"
+            )
+        }) {
+            return Ok(t.clone());
+        }
+        jeda(3000);
+    }
+    println!("Tombol salin jawaban tidak ditemukan. Tombol salin yang ada:");
+    for t in cari(auto, gpt, ControlType::Button) {
+        let nama = t.get_name().unwrap_or_default();
+        if nama.starts_with("Copy") {
+            println!("- {nama}");
+        }
+    }
+    Err("Jawaban tidak bisa disalin.".into())
+}
+
+fn main() -> Hasil<()> {
+    let nama = env::args()
+        .nth(1)
+        .ok_or("Sebutkan nama chat. Contoh: -- ANDA")?
+        .to_lowercase();
+    let auto = UIAutomation::new()?;
+    unsafe { SetProcessDPIAware() };
+    kursor::mulai();
+    jeda(50);
+    kursor::pikir();
+
+    // 4. Ambil jawaban ChatGPT.
+    println!("1. Menunggu jawaban ChatGPT...");
+    let gpt = jendela(&auto, "ChatGPT")?;
+    let salin = tombol_salin(&auto, &gpt)?;
+    kosongkan_clipboard();
+    tekan(&salin, false)?;
+    jeda(500);
+    let jawaban = teks_clipboard().ok_or("Jawaban tidak masuk clipboard.")?;
+
+    // 5. Tempel ke WhatsApp.
+    println!("2. Menempel ke WhatsApp...");
+    let wa = jendela(&auto, "WhatsApp")?;
+    wa.set_focus()?;
+    jeda(300);
+    if !kolom_pesan(&auto, &wa, &nama) {
+        return Err("Chat yang terbuka bukan tujuan. Buka chatnya dulu.".into());
+    }
+    let pesan = cari(&auto, &wa, ControlType::Edit)
+        .into_iter()
+        .find(|e| {
+            let label = e.get_name().unwrap_or_default().to_lowercase();
+            label.starts_with("type a message to")
+        })
+        .ok_or("Kolom pesan tidak ditemukan.")?;
+    ketik_aman(&auto, "WhatsApp", &pesan, "{ctrl}v")?;
+
+    kursor::sembunyikan();
+    println!("\n--- Jawaban ---\n{jawaban}\n---------------");
+    print!("Kirim ke '{nama}'? (y/n) ");
+    io::stdout().flush()?;
+    let mut jawab = String::new();
+    io::stdin().read_line(&mut jawab)?;
+    if !jawab.trim().eq_ignore_ascii_case("y") {
+        println!("Tidak dikirim. Teksnya masih di kolom pesan.");
+        return Ok(());
+    }
+
+    // Cek penerima sekali lagi tepat sebelum mengirim.
+    if !kolom_pesan(&auto, &wa, &nama) {
+        return Err("Chat sudah berganti. Tidak dikirim.".into());
+    }
+    ketik_aman(&auto, "WhatsApp", &pesan, "{enter}")?;
+    println!("Terkirim.");
+    Ok(())
+}

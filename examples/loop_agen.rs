@@ -1,18 +1,27 @@
 use serde_json::{json, Value};
 use std::{env, error::Error, io, io::Write, process, process::Command, thread, time::Duration};
-use uiautomation::patterns::{UIInvokePattern, UITextPattern, UIWindowPattern};
+use uiautomation::patterns::{
+    UIExpandCollapsePattern, UIInvokePattern, UISelectionItemPattern, UITextPattern,
+    UITogglePattern, UIWindowPattern,
+};
 use uiautomation::types::{ControlType, Handle, WindowVisualState};
 use uiautomation::{UIAutomation, UIElement, UITreeWalker};
+
+#[path = "../src/kursor.rs"]
+mod kursor;
 
 type Hasil<T> = Result<T, Box<dyn Error>>;
 
 const MAKS_LANGKAH: usize = 25;
-const KATA_BERISIKO: [&str; 10] = [
+const KATA_BERISIKO: [&str; 12] = [
     "send", "kirim", "delete", "hapus", "pay", "bayar", "install", "pasang", "save", "close",
+    "exit", "print",
 ];
 const PETUNJUK: &str = r#"Kamu Axon, agen di Windows. Setiap giliran pilih SATU aksi dan balas HANYA JSON:
 {"aksi":"buka","app":"notepad|kalkulator|explorer"}
 {"aksi":"split","kiri":"nama aplikasi atau potongan judul","kanan":"nama aplikasi atau potongan judul"}
+{"aksi":"lihat","app":"notepad|kalkulator"}
+{"aksi":"pindah_tab","nama":"nama tab Notepad yang disebut pengguna"}
 {"aksi":"cari","kata":"yang dicari di Google, kosong kalau hanya membuka Chrome","akun":"nama akun yang disebut pengguna, atau kosong"}
 {"aksi":"jendela","app":"terminal|notepad|kalkulator|chrome|explorer|potongan judul jendela lain","perintah":"minimize|maximize|normal|kiri|kanan|tutup|tab_baru|tutup_tab"}
 Untuk Chrome pakai "cari" (sekali saja, lalu "selesai"); jangan klik atau ketik di Chrome.
@@ -24,6 +33,11 @@ Untuk dua jendela berdampingan pakai "split" satu kali, lalu "selesai".
 Jangan pakai "tutup" kecuali pengguna memintanya.
 Perhatikan "Kondisi". Aplikasi yang tertutup akan dibuka otomatis oleh "split" dan "jendela".
 Kalau sebuah aksi GAGAL, baca pesannya dan coba cara lain; jangan ulangi aksi yang sama.
+Sapaan atau pertanyaan yang tidak butuh aksi: langsung "selesai" berisi jawabanmu.
+Kamu tidak bisa menjalankan perintah terminal atau Git.
+Untuk menekan tombol atau menu, atau menyebutkan tombol yang ada: pakai "lihat" dulu (tidak membuat tab baru), lalu "klik" atau "selesai".
+"buka" notepad hanya untuk menulis. Untuk menutup tab pakai "jendela" dengan "tutup_tab".
+Untuk membuka tab Notepad yang sudah ada pakai "pindah_tab"; jangan membuat atau mengetik apa pun.
 "terminal" adalah jendela tempat pengguna mengetik perintah ini.
 Untuk mengatur jendela pakai "jendela" saja, tanpa "buka". Split screen = satu aplikasi "kiri", lainnya "kanan".
 {"aksi":"klik","nomor":1}
@@ -89,6 +103,7 @@ fn catat(pesan: &str) {
 unsafe extern "system" {
     fn GetAsyncKeyState(tombol: i32) -> i16;
     fn GetForegroundWindow() -> isize;
+    fn SetProcessDPIAware() -> i32;
     fn SystemParametersInfoW(aksi: u32, param: u32, data: *mut Kotak, ubah: u32) -> i32;
     fn MoveWindow(hwnd: isize, x: i32, y: i32, lebar: i32, tinggi: i32, gambar: i32) -> i32;
 }
@@ -109,21 +124,31 @@ fn tanya_model(isi_pesan: &str) -> Hasil<Value> {
     let alamat = env::var("AXON_BASE_URL").unwrap_or("http://localhost:20128/v1".into());
     let model = env::var("AXON_MODEL").unwrap_or("gq/openai/gpt-oss-120b".into());
 
-    let isi = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()?
-        .post(format!("{alamat}/chat/completions"))
-        .bearer_auth(key)
-        .json(&json!({
-            "model": model,
-            "stream": false,
-            "messages": [
-                { "role": "system", "content": PETUNJUK },
-                { "role": "user", "content": isi_pesan }
-            ]
-        }))
-        .send()?
-        .text()?;
+    let mut percobaan = 0;
+    let isi = loop {
+        percobaan += 1;
+        let balasan = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .build()?
+            .post(format!("{alamat}/chat/completions"))
+            .bearer_auth(&key)
+            .json(&json!({
+                "model": model,
+                "stream": false,
+                "messages": [
+                    { "role": "system", "content": PETUNJUK },
+                    { "role": "user", "content": isi_pesan }
+                ]
+            }))
+            .send()?
+            .text()?;
+        if percobaan < 4 && balasan.contains("rate_limit") {
+            println!("Kena batas model, menunggu 10 detik...");
+            thread::sleep(Duration::from_secs(10));
+            continue;
+        }
+        break balasan;
+    };
 
     // Baca objek JSON pertama; 9Router bisa menambahkan teks sesudahnya.
     let data: Value = serde_json::Deserializer::from_str(&isi)
@@ -135,9 +160,15 @@ fn tanya_model(isi_pesan: &str) -> Hasil<Value> {
         .as_str()
         .ok_or_else(|| format!("Model gagal menjawab: {isi}"))?;
     // Ambil objek JSON pertama saja. Model kadang mengirim dua aksi sekaligus.
-    let awal = teks
-        .find('{')
-        .ok_or_else(|| format!("Jawaban bukan JSON: {teks}"))?;
+    // Jawaban berupa teks biasa dianggap sebagai jawaban akhir.
+    let Some(awal) = teks
+        .trim_start()
+        .starts_with(['{', '`'])
+        .then(|| teks.find('{'))
+        .flatten()
+    else {
+        return Ok(json!({ "aksi": "selesai", "teks": teks }));
+    };
     match serde_json::Deserializer::from_str(&teks[awal..])
         .into_iter::<Value>()
         .next()
@@ -373,6 +404,44 @@ fn buka(auto: &UIAutomation, app: &str) -> Hasil<UIElement> {
     Ok(jendela)
 }
 
+// Kursor ungu meluncur ke tengah elemen sebelum aksi dijalankan.
+fn tunjuk(elemen: &UIElement) {
+    if let Ok(k) = elemen.get_bounding_rectangle() {
+        kursor::gerak(
+            (k.get_left() + k.get_right()) / 2,
+            (k.get_top() + k.get_bottom()) / 2,
+        );
+        kursor::klik();
+    }
+}
+
+fn pindah_tab(auto: &UIAutomation, nama: &str) -> Hasil<()> {
+    let dicari = nama.trim().to_lowercase();
+    if dicari.is_empty() {
+        return Err("Nama tab kosong.".into());
+    }
+    let notepad = temukan(auto, "notepad")?;
+    let jendela: UIWindowPattern = notepad.get_pattern()?;
+    jendela.set_window_visual_state(WindowVisualState::Normal)?;
+    notepad.set_focus()?;
+
+    let tab = auto
+        .create_matcher()
+        .from(notepad)
+        .control_type(ControlType::TabItem)
+        .timeout(3000)
+        .find_all()?;
+    for t in tab {
+        if t.get_name()?.to_lowercase().contains(&dicari) {
+            let pilih: UISelectionItemPattern = t.get_pattern()?;
+            pilih.select()?;
+            tunjuk(&t);
+            return Ok(());
+        }
+    }
+    Err(format!("Tidak ada tab bernama '{nama}'.").into())
+}
+
 // Kumpulkan elemen yang berguna. Tab, judul jendela, dan isi dokumen tidak dikirim.
 fn kumpulkan(
     walker: &UITreeWalker,
@@ -386,8 +455,25 @@ fn kumpulkan(
     let nama = elemen.get_name()?;
     let berguna = matches!(
         jenis,
-        ControlType::Button | ControlType::MenuItem | ControlType::Edit | ControlType::Document
-    ) || (matches!(jenis, ControlType::Text) && nama.starts_with("Display is"));
+        ControlType::Button
+            | ControlType::SplitButton
+            | ControlType::CheckBox
+            | ControlType::ComboBox
+            | ControlType::MenuItem
+            | ControlType::Edit
+            | ControlType::Document
+    ) || (matches!(jenis, ControlType::Text)
+        && [
+            "Display is",
+            "Line ",
+            "Ln ",
+            " characters",
+            "Plain text",
+            "Windows (",
+            "UTF-",
+        ]
+        .iter()
+        .any(|kata| nama.contains(kata)));
     if berguna {
         hasil.push((elemen.clone(), format!("{jenis:?} \"{nama}\"")));
     }
@@ -421,6 +507,7 @@ fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
     let hwnd = unsafe { GetForegroundWindow() };
     let terminal = auto.element_from_handle(Handle::from(hwnd))?;
     let mut jendela: Option<UIElement> = None;
+    let mut sudah_dibuka: Vec<String> = Vec::new();
     let mut riwayat: Vec<String> = Vec::new();
 
     let mut gagal = 0;
@@ -443,6 +530,7 @@ fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
             daftar.join("\n")
         );
 
+        kursor::pikir();
         let aksi = tanya_model(&pesan)?;
         println!("Langkah {langkah}: {aksi}");
         catat(&format!("LANGKAH {langkah}: {aksi}"));
@@ -451,12 +539,44 @@ fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
             nomor.checked_sub(1).and_then(|i| elemen.get(i))
         };
 
+        // Aksi jendela atau pencarian yang persis sama tidak perlu diulang.
+        let diulang = matches!(
+            aksi["aksi"].as_str(),
+            Some("jendela" | "cari" | "split" | "lihat" | "pindah_tab")
+        ) && riwayat.last() == Some(&aksi.to_string());
+        if diulang {
+            println!("Selesai.");
+            sesi.obrolan
+                .push(format!("Pengguna: {tugas}\nAxon: selesai"));
+            return Ok(());
+        }
+
+        let teks_aksi = aksi.to_string();
+        if aksi["aksi"] == "klik"
+            && riwayat
+                .iter()
+                .rev()
+                .take(2)
+                .filter(|r| **r == teks_aksi)
+                .count()
+                == 2
+        {
+            return Err("Klik yang sama berulang tiga kali, berhenti.".into());
+        }
+
         // true berarti tugas selesai atau dibatalkan.
         let hasil: Hasil<bool> = (|| {
             match aksi["aksi"].as_str() {
                 Some("buka") => {
                     let app = aksi["app"].as_str().unwrap_or("");
+                    if sudah_dibuka.iter().any(|a| a == app) {
+                        return Err(format!(
+                            "{app} sudah dibuka, lanjut ke \"ketik\", \"klik\", atau \"selesai\"."
+                        )
+                        .into());
+                    }
                     let dibuka = buka(&auto, app)?;
+                    sudah_dibuka.push(app.to_string());
                     // Isi Chrome dan Explorer bisa pribadi, jadi belum dibaca.
                     jendela = matches!(app, "notepad" | "kalkulator").then_some(dibuka);
                 }
@@ -480,6 +600,21 @@ fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                     posisikan(&jendela_kanan, "kanan")?;
                     jendela = None;
                 }
+                Some("lihat") => {
+                    let app = aksi["app"].as_str().unwrap_or("").to_lowercase();
+                    if !matches!(app.as_str(), "notepad" | "kalkulator") {
+                        return Err("Isi aplikasi itu belum boleh dibaca.".into());
+                    }
+                    let target = temukan(&auto, &app)?;
+                    let pola: UIWindowPattern = target.get_pattern()?;
+                    pola.set_window_visual_state(WindowVisualState::Normal)?;
+                    target.set_focus()?;
+                    jendela = Some(target);
+                }
+                Some("pindah_tab") => {
+                    pindah_tab(&auto, aksi["nama"].as_str().unwrap_or(""))?;
+                    jendela = None;
+                }
                 Some("jendela") => {
                     let app = aksi["app"].as_str().unwrap_or("");
                     atur_jendela(
@@ -495,14 +630,21 @@ fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                         println!("Dibatalkan.");
                         return Ok(true);
                     }
-                    match target.get_pattern::<UIInvokePattern>() {
-                        Ok(pola) => pola.invoke()?,
-                        Err(_) => target.click()?,
+                    tunjuk(target);
+                    if let Ok(p) = target.get_pattern::<UIInvokePattern>() {
+                        p.invoke()?;
+                    } else if let Ok(p) = target.get_pattern::<UITogglePattern>() {
+                        p.toggle()?;
+                    } else if let Ok(p) = target.get_pattern::<UIExpandCollapsePattern>() {
+                        p.expand()?;
+                    } else {
+                        target.click()?; // jalan terakhir: memakai mouse asli
                     }
                 }
                 Some("ketik") => {
                     let (target, _) = pilih().ok_or("Nomor elemen tidak ada.")?;
                     let teks = aksi["teks"].as_str().unwrap_or("");
+                    tunjuk(target);
                     for (i, baris) in teks.lines().enumerate() {
                         if i > 0 {
                             target.send_keys("{enter}", 10)?;
@@ -547,9 +689,11 @@ fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
 }
 
 fn main() -> Hasil<()> {
+    unsafe { SetProcessDPIAware() };
     pantau_esc();
+    kursor::mulai();
     let mut sesi = Sesi::default();
-    println!("Axon v11 siap. Tekan Esc untuk berhenti.");
+    println!("Axon v16 siap. Tekan Esc untuk berhenti.");
     loop {
         print!("> ");
         io::stdout().flush()?;
@@ -562,7 +706,9 @@ fn main() -> Hasil<()> {
             "" => continue,
             tugas => {
                 catat(&format!("TUGAS: {tugas}"));
-                match kerjakan(tugas, &mut sesi) {
+                let hasil = kerjakan(tugas, &mut sesi);
+                kursor::sembunyikan();
+                match hasil {
                     Ok(()) => catat("AKHIR: tugas berakhir"),
                     Err(e) => {
                         println!("Gagal: {e}");

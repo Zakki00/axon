@@ -5,14 +5,34 @@ use uiautomation::types::ControlType;
 use uiautomation::{Result, UIAutomation, UIElement, UITreeWalker};
 
 // Hanya label umum ini yang ditampilkan apa adanya.
-const AMAN: [&str; 16] = [
-    "search", "cari", "send", "kirim", "attach", "lampirkan", "message", "pesan",
-    "copy", "salin", "download", "unduh", "photo", "foto", "chat", "ask",
+const AMAN: [&str; 19] = [
+    "search",
+    "cari",
+    "send",
+    "kirim",
+    "attach",
+    "lampirkan",
+    "message",
+    "pesan",
+    "copy",
+    "salin",
+    "download",
+    "unduh",
+    "photo",
+    "foto",
+    "chat",
+    "ask",
+    "remove",
+    "file",
+    "image",
 ];
 
 fn samarkan(jenis: ControlType, nama: &str) -> String {
     let kecil = nama.to_lowercase();
-    let tombol = matches!(jenis, ControlType::Button | ControlType::Edit | ControlType::MenuItem);
+    let tombol = matches!(
+        jenis,
+        ControlType::Button | ControlType::Edit | ControlType::MenuItem | ControlType::Image
+    );
     // Label pendek tanpa angka yang mengandung kata umum.
     if tombol
         && nama.chars().count() <= 30
@@ -57,7 +77,11 @@ fn cetak(
 }
 
 // Mencari jendela yang judulnya memuat kata tertentu.
-fn cari(automation: &UIAutomation, walker: &UITreeWalker, dicari: &str) -> Result<Option<UIElement>> {
+fn cari(
+    automation: &UIAutomation,
+    walker: &UITreeWalker,
+    dicari: &str,
+) -> Result<Option<UIElement>> {
     let mut jendela = walker.get_first_child(&automation.get_root_element()?);
     while let Ok(j) = jendela {
         if j.get_name()?.to_lowercase().contains(dicari) {
@@ -81,13 +105,20 @@ fn buka(dicari: &str) -> bool {
         return false;
     };
     let daftar = String::from_utf8_lossy(&daftar.stdout);
-    let aplikasi: Vec<(&str, &str)> = daftar.lines().filter_map(|b| b.trim().split_once('|')).collect();
+    let aplikasi: Vec<(&str, &str)> = daftar
+        .lines()
+        .filter_map(|b| b.trim().split_once('|'))
+        .collect();
 
     // Nama yang sama persis didahulukan, baru yang memuat kata itu.
     let pilihan = aplikasi
         .iter()
         .find(|(nama, _)| nama.to_lowercase() == dicari)
-        .or_else(|| aplikasi.iter().find(|(nama, _)| nama.to_lowercase().contains(dicari)));
+        .or_else(|| {
+            aplikasi
+                .iter()
+                .find(|(nama, _)| nama.to_lowercase().contains(dicari))
+        });
     let Some((nama, id)) = pilihan else {
         return false;
     };
@@ -99,7 +130,10 @@ fn buka(dicari: &str) -> bool {
 }
 
 fn main() -> Result<()> {
-    let dicari = std::env::args().nth(1).unwrap_or("WhatsApp".into()).to_lowercase();
+    let dicari = std::env::args()
+        .nth(1)
+        .unwrap_or("WhatsApp".into())
+        .to_lowercase();
     let automation = UIAutomation::new()?;
     let walker = automation.get_control_view_walker()?;
 
@@ -107,7 +141,9 @@ fn main() -> Result<()> {
     let mut jendela = cari(&automation, &walker, &dicari)?;
     if jendela.is_none() {
         if !buka(&dicari) {
-            println!("'{dicari}' tidak ada di daftar aplikasi. Kalau versi web, buka dulu di browser.");
+            println!(
+                "'{dicari}' tidak ada di daftar aplikasi. Kalau versi web, buka dulu di browser."
+            );
             return Ok(());
         }
         for _ in 0..30 {
