@@ -8,6 +8,7 @@ use uiautomation::patterns::{
 use uiautomation::types::{ControlType, Handle, WindowVisualState};
 use uiautomation::{UIAutomation, UIElement, UITreeWalker};
 
+mod berkas;
 mod kursor;
 mod soal;
 
@@ -26,6 +27,11 @@ const PETUNJUK: &str = r#"Kamu Axon, agen di Windows. Setiap giliran pilih SATU 
 {"aksi":"tutup_banyak","setelah":"nama tab; kosong berarti semua tab"}
 {"aksi":"susun","jenis":"2kiri_lebar|3kolom|3tengah_lebar|3kiri_tinggi|4kotak","jendela":["urut dari kiri ke kanan, atas ke bawah"]}
 {"aksi":"tutup_semua","kecuali":["nama aplikasi yang tetap terbuka"]}
+{"aksi":"tulis_word","topik":"permintaan lengkap pengguna soal isi dokumen"}
+{"aksi":"tombol_word","nama":"nama tombol Word dalam bahasa Inggris, misalnya Bold, Center, Table"}
+{"aksi":"atur_word","margin_cm":{"kiri":4,"atas":4,"kanan":3,"bawah":3},"kertas":"A4","orientasi":"potret|lanskap","spasi":1.5,"font":"Times New Roman","ukuran":12,"perataan":"kiri|tengah|kanan|rata","nomor_halaman":true}
+{"aksi":"gambar_word","file":"nama file gambar","lebar_cm":12,"keterangan":""}
+{"aksi":"berkas","op":"daftar|cari|info|buka|hapus|ubah_nama|pindah|isi_dialog","nama":"sebagian nama file, boleh kosong untuk daftar dan info","folder":"Downloads|Desktop|Documents|Pictures|Videos|Music atau kosong","tujuan":"folder tujuan untuk pindah","baru":"nama baru"}
 {"aksi":"cari","kata":"yang dicari di Google, kosong kalau hanya membuka Chrome","akun":"nama akun yang disebut pengguna, atau kosong"}
 {"aksi":"jendela","app":"terminal|notepad|kalkulator|chrome|explorer|potongan judul jendela lain","perintah":"minimize|maximize|normal|kiri|kanan|tutup|tab_baru|tutup_tab"}
 Untuk Chrome pakai "cari" (sekali saja, lalu "selesai"); jangan klik atau ketik di Chrome.
@@ -50,6 +56,9 @@ Nomor layout yang disebut pengguna (dihitung dari kiri ke kanan, lalu baris beri
 1=2sama, 2=3kiri_tinggi, 3=4kotak, 4=2sama, 5=2kiri_lebar, 6=3kolom, 7=3kiri_tinggi, 8=4kotak, 9=3tengah_lebar.
 "2sama" dikerjakan dengan "split"; bentuk lain dengan "susun". Kalau nama aplikasinya belum disebut, tanyakan lewat "selesai".
 Untuk menutup semua aplikasi (dengan atau tanpa pengecualian) pakai "tutup_semua" satu kali. Jangan menutupnya satu per satu.
+Untuk menulis di Word pakai "tulis_word" satu kali; jangan "buka" word dulu.
+Di "atur_word" isi HANYA kolom yang diminta pengguna. "margin 4 4 3 3" berarti kiri 4, atas 4, kanan 3, bawah 3.
+Urusan file pakai "berkas". Kalau jendela pilih file (Open atau Insert) sedang terbuka, pakai op "isi_dialog".
 "terminal" adalah jendela tempat pengguna mengetik perintah ini.
 Untuk mengatur jendela pakai "jendela" saja, tanpa "buka". Split screen = satu aplikasi "kiri", lainnya "kanan".
 {"aksi":"klik","nomor":1}
@@ -910,6 +919,239 @@ fn tutup_semua(auto: &UIAutomation, terminal: &UIElement, kecuali: &[String]) ->
     Ok(())
 }
 
+const PETUNJUK_DOKUMEN: &str = r###"Tulis isi dokumen Word sesuai permintaan, dalam bahasa yang dipakai pengguna.
+Balas teks dokumennya saja, tanpa pembuka. Awali judul dan judul bab dengan "# ", subjudul dengan "## ".
+Jangan pakai markdown lain, tabel, atau tanda bintang. Jangan mengarang daftar pustaka atau angka statistik."###;
+
+// Menekan tombol Word berdasarkan namanya; kalau tidak ada, cari di tab ribbon lain.
+fn tombol_word(auto: &UIAutomation, nama: &str) -> Hasil<()> {
+    if nama.trim().is_empty() {
+        return Err("Nama tombol kosong.".into());
+    }
+    let word = auto
+        .create_matcher()
+        .classname("OpusApp")
+        .depth(2)
+        .timeout(2000)
+        .find_first()
+        .map_err(|_| "Word belum terbuka.")?;
+    word.set_focus()?;
+
+    let cari = |label: &str| {
+        auto.create_matcher()
+            .from(word.clone())
+            .name(label)
+            .depth(20)
+            .timeout(500)
+            .find_first()
+    };
+    let mut hasil = cari(nama);
+    for tab in [
+        "Home",
+        "Insert",
+        "Design",
+        "Layout",
+        "References",
+        "Review",
+        "View",
+    ] {
+        if hasil.is_ok() {
+            break;
+        }
+        if let Ok(t) = cari(tab) {
+            if let Ok(pilih) = t.get_pattern::<UISelectionItemPattern>() {
+                pilih.select()?;
+                thread::sleep(Duration::from_millis(400));
+                hasil = cari(nama);
+            }
+        }
+    }
+    let target = hasil.map_err(|_| format!("Tombol '{nama}' tidak ditemukan di Word."))?;
+    if !setuju(nama)? {
+        println!("Dibatalkan.");
+        return Ok(());
+    }
+    tunjuk(&target);
+    if let Ok(p) = target.get_pattern::<UIInvokePattern>() {
+        p.invoke()?;
+    } else if let Ok(p) = target.get_pattern::<UITogglePattern>() {
+        p.toggle()?;
+    } else if let Ok(p) = target.get_pattern::<UIExpandCollapsePattern>() {
+        p.expand()?;
+    } else if let Ok(p) = target.get_pattern::<UISelectionItemPattern>() {
+        p.select()?;
+    } else {
+        target.click()?;
+    }
+    Ok(())
+}
+
+// Skripnya tetap; data dari model hanya dikirim lewat variabel lingkungan,
+// jadi tidak pernah dijalankan sebagai perintah.
+const SKRIP_ATUR: &str = r#"
+$ErrorActionPreference = 'Stop'
+$d = $env:AXON_DATA | ConvertFrom-Json
+$word = [Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application')
+$doc = $word.ActiveDocument
+$cm = 28.3465
+$p = $doc.PageSetup
+if ($d.kertas -eq 'A4') { $p.PageWidth = 21 * $cm; $p.PageHeight = 29.7 * $cm }
+if ($d.orientasi -eq 'potret') { $p.Orientation = 0 }
+if ($d.orientasi -eq 'lanskap') { $p.Orientation = 1 }
+$m = $d.margin_cm
+if ($m.kiri) { $p.LeftMargin = $m.kiri * $cm }
+if ($m.atas) { $p.TopMargin = $m.atas * $cm }
+if ($m.kanan) { $p.RightMargin = $m.kanan * $cm }
+if ($m.bawah) { $p.BottomMargin = $m.bawah * $cm }
+if ($d.font) { $doc.Content.Font.Name = [string]$d.font }
+if ($d.ukuran) { $doc.Content.Font.Size = [single]$d.ukuran }
+if ($d.spasi) {
+    $doc.Content.ParagraphFormat.LineSpacingRule = 5
+    $doc.Content.ParagraphFormat.LineSpacing = 12 * [single]$d.spasi
+}
+$rata = @{ kiri = 0; tengah = 1; kanan = 2; rata = 3 }
+if ($d.perataan) { $doc.Content.ParagraphFormat.Alignment = $rata[[string]$d.perataan] }
+if ($d.nomor_halaman) { $doc.Sections.Item(1).Footers.Item(1).PageNumbers.Add(1) | Out-Null }
+"#;
+
+const SKRIP_GAMBAR: &str = r#"
+$ErrorActionPreference = 'Stop'
+$d = $env:AXON_DATA | ConvertFrom-Json
+$word = [Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application')
+$g = $word.Selection.InlineShapes.AddPicture([string]$d.jalur, $false, $true)
+$g.LockAspectRatio = -1
+if ($d.lebar_cm) { $g.Width = [single]$d.lebar_cm * 28.3465 }
+$g.Range.ParagraphFormat.Alignment = 1
+if ($d.keterangan) {
+    $r = $g.Range
+    $r.Collapse(0)
+    $r.InsertAfter([char]13 + [string]$d.keterangan)
+    $r.ParagraphFormat.Alignment = 1
+}
+"#;
+
+fn jalankan_word(skrip: &str, data: &Value) -> Hasil<()> {
+    let hasil = Command::new("powershell")
+        .args(["-NoProfile", "-Command", skrip])
+        .env("AXON_DATA", data.to_string())
+        .env_remove("AXON_API_KEY")
+        .output()?;
+    if !hasil.status.success() {
+        let pesan = String::from_utf8_lossy(&hasil.stderr);
+        let ringkas = pesan.lines().next().unwrap_or("kesalahan tidak diketahui");
+        return Err(format!("Word menolak (pastikan dokumen terbuka): {ringkas}").into());
+    }
+    Ok(())
+}
+
+// Mencari gambar di folder pribadi yang umum. Daftarnya tidak dikirim ke model.
+fn cari_gambar(nama: &str) -> Hasil<String> {
+    let dicari = nama.trim().to_lowercase();
+    if dicari.is_empty() {
+        return Err("Nama gambar kosong.".into());
+    }
+    let rumah = env::var("USERPROFILE")?;
+    let mut cocok = Vec::new();
+    for induk in [rumah.clone(), format!(r"{rumah}\OneDrive")] {
+        for folder in [
+            "Downloads",
+            "Pictures",
+            "Pictures\\Screenshots",
+            "Desktop",
+            "Documents",
+        ] {
+            let Ok(isi) = std::fs::read_dir(format!(r"{induk}\{folder}")) else {
+                continue;
+            };
+            for berkas in isi.flatten() {
+                let kecil = berkas.file_name().to_string_lossy().to_lowercase();
+                let gambar = [".png", ".jpg", ".jpeg", ".gif", ".bmp"]
+                    .iter()
+                    .any(|a| kecil.ends_with(a));
+                if gambar && kecil.contains(&dicari) {
+                    cocok.push(berkas.path().to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    match cocok.len() {
+        0 => Err(format!("Gambar '{nama}' tidak ditemukan.").into()),
+        1 => Ok(cocok.remove(0)),
+        _ => {
+            for (i, jalur) in cocok.iter().take(15).enumerate() {
+                println!("{}. {jalur}", i + 1);
+            }
+            print!("Pakai gambar nomor berapa? ");
+            io::stdout().flush()?;
+            let mut jawab = String::new();
+            io::stdin().read_line(&mut jawab)?;
+            let nomor: usize = jawab.trim().parse()?;
+            nomor
+                .checked_sub(1)
+                .and_then(|i| cocok.get(i).cloned())
+                .ok_or_else(|| "Nomor tidak ada.".into())
+        }
+    }
+}
+
+// Selalu membuka dokumen baru, supaya file lama tidak pernah tertimpa.
+fn tulis_word(auto: &UIAutomation, teks: &str) -> Hasil<()> {
+    if teks.trim().is_empty() {
+        return Err("Tidak ada teks untuk ditulis.".into());
+    }
+    // /w = buka Word dengan dokumen kosong baru.
+    Command::new("cmd")
+        .args(["/C", "start", "", "winword.exe", "/w"])
+        .status()?;
+
+    // Tunggu sampai jendela terdepan adalah dokumen baru milik Word.
+    let mut baru = None;
+    for _ in 0..40 {
+        thread::sleep(Duration::from_millis(500));
+        let depan = auto.element_from_handle(Handle::from(unsafe { GetForegroundWindow() }))?;
+        let judul = depan.get_name().unwrap_or_default();
+        if depan.get_classname().unwrap_or_default() == "OpusApp"
+            && (judul.starts_with("Document") || judul.starts_with("Dokumen"))
+        {
+            baru = Some(depan);
+            break;
+        }
+    }
+    let word = baru.ok_or("Dokumen baru Word tidak muncul, tidak ada yang diketik.")?;
+    thread::sleep(Duration::from_secs(1));
+
+    let dokumen = auto
+        .create_matcher()
+        .from(word.clone())
+        .control_type(ControlType::Document)
+        .depth(20)
+        .timeout(5000)
+        .find_first()?;
+    let hwnd: isize = word.get_native_window_handle()?.into();
+    dokumen.set_focus()?;
+    for (i, baris) in teks.lines().enumerate() {
+        // Berhenti kalau pengguna pindah ke jendela lain.
+        if unsafe { GetForegroundWindow() } != hwnd {
+            return Err("Fokus pindah dari Word, berhenti mengetik.".into());
+        }
+        if i > 0 {
+            dokumen.send_keys("{enter}", 10)?;
+        }
+        // "# " dan "## " menjadi gaya Heading 1 dan Heading 2 milik Word.
+        let isi = if let Some(judul) = baris.strip_prefix("## ") {
+            dokumen.send_keys("{ctrl}{alt}2", 10)?;
+            judul
+        } else if let Some(judul) = baris.strip_prefix("# ") {
+            dokumen.send_keys("{ctrl}{alt}1", 10)?;
+            judul
+        } else {
+            baris
+        };
+        dokumen.send_text(isi, 1)?;
+    }
+    Ok(())
+}
+
 // Kumpulkan elemen yang berguna. Tab, judul jendela, dan isi dokumen tidak dikirim.
 fn kumpulkan(
     walker: &UITreeWalker,
@@ -968,6 +1210,59 @@ fn setuju(label: &str) -> Hasil<bool> {
     Ok(jawab.trim().eq_ignore_ascii_case("y"))
 }
 
+// Perintah sederhana dikenali langsung oleh kode, tanpa bertanya ke model.
+// Kalau ragu sedikit saja, kembalikan None supaya model yang memahaminya.
+fn jalur_cepat(tugas: &str) -> Option<Value> {
+    let kecil = tugas.to_lowercase();
+    let mut kata: Vec<&str> = kecil.split_whitespace().collect();
+    while matches!(kata.first(), Some(&("oke" | "ok" | "tolong" | "coba"))) {
+        kata.remove(0);
+    }
+    while matches!(kata.last(), Some(&("dong" | "ya" | "deh"))) {
+        kata.pop();
+    }
+    let kalimat = kata.join(" ");
+
+    // "tutup semua [aplikasi] [kecuali a, b dan c]"
+    if let Some(sisa) = kalimat.strip_prefix("tutup semua") {
+        let sisa = sisa.trim();
+        let sisa = sisa.strip_prefix("aplikasi").unwrap_or(sisa).trim();
+        if sisa.is_empty() {
+            return Some(json!({ "aksi": "tutup_semua", "kecuali": [] }));
+        }
+        let daftar = sisa.strip_prefix("kecuali ")?.replace(" dan ", ",");
+        let kecuali: Vec<&str> = daftar
+            .split(',')
+            .map(str::trim)
+            .filter(|n| !n.is_empty() && !matches!(*n, "terminal" | "terminal ini"))
+            .collect();
+        // Nama yang panjang berarti kalimatnya rumit, serahkan ke model.
+        if kecuali.iter().any(|n| n.split_whitespace().count() > 3) {
+            return None;
+        }
+        return Some(json!({ "aksi": "tutup_semua", "kecuali": kecuali }));
+    }
+
+    // "buka X", "tutup X", "minimize X", "maximize X" dengan satu nama aplikasi.
+    let (perintah, app) = kalimat.split_once(' ')?;
+    let rumit = [
+        "tab", "semua", "dan", "lalu", "di", "yang", "chrome", "file", "menu", "itu", "ini",
+    ];
+    if app.split_whitespace().count() > 2
+        || app.contains(',')
+        || app.split_whitespace().any(|k| rumit.contains(&k))
+    {
+        return None;
+    }
+    match perintah {
+        "buka" => Some(json!({ "aksi": "buka", "app": app })),
+        "tutup" | "minimize" | "maximize" => {
+            Some(json!({ "aksi": "jendela", "app": app, "perintah": perintah }))
+        }
+        _ => None,
+    }
+}
+
 fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
     let auto = UIAutomation::new()?;
     let walker = auto.get_control_view_walker()?;
@@ -998,13 +1293,25 @@ fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
             daftar.join("\n")
         );
 
-        kursor::pikir();
-        // Model kadang salah menulis JSON; minta sekali lagi sebelum menyerah.
-        let aksi = match tanya_model(PETUNJUK, &pesan) {
-            Ok(aksi) => aksi,
-            Err(e) => {
-                println!("Jawaban model rusak, mencoba lagi... ({e})");
-                tanya_model(PETUNJUK, &pesan)?
+        // Langkah pertama boleh lewat jalur cepat; sisanya ditentukan model.
+        let cepat = if langkah == 1 {
+            jalur_cepat(tugas)
+        } else {
+            None
+        };
+        let lewat_kode = cepat.is_some();
+        let aksi = match cepat {
+            Some(aksi) => aksi,
+            None => {
+                kursor::pikir();
+                // Model kadang salah menulis JSON; minta sekali lagi sebelum menyerah.
+                match tanya_model(PETUNJUK, &pesan) {
+                    Ok(aksi) => aksi,
+                    Err(e) => {
+                        println!("Jawaban model rusak, mencoba lagi... ({e})");
+                        tanya_model(PETUNJUK, &pesan)?
+                    }
+                }
             }
         };
         println!("Langkah {langkah}: {aksi}");
@@ -1104,6 +1411,38 @@ fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                     tutup_semua(&auto, &terminal, &kecuali)?;
                     return Ok(true);
                 }
+                Some("tombol_word") => {
+                    tombol_word(&auto, aksi["nama"].as_str().unwrap_or(""))?;
+                    return Ok(true);
+                }
+                Some("atur_word") => {
+                    jalankan_word(SKRIP_ATUR, &aksi)?;
+                    println!("Pengaturan dokumen diterapkan (Ctrl+Z di Word untuk membatalkan).");
+                    return Ok(true);
+                }
+                Some("gambar_word") => {
+                    let mut data = aksi.clone();
+                    data["jalur"] = json!(cari_gambar(aksi["file"].as_str().unwrap_or(""))?);
+                    jalankan_word(SKRIP_GAMBAR, &data)?;
+                    println!("Gambar dimasukkan.");
+                    return Ok(true);
+                }
+                Some("berkas") => {
+                    berkas::jalankan(&aksi)?;
+                    return Ok(true);
+                }
+                Some("tulis_word") => {
+                    // Isi panjang diminta terpisah sebagai teks biasa, bukan JSON.
+                    println!("Menyusun isi dokumen...");
+                    kursor::pikir();
+                    let topik = aksi["topik"].as_str().unwrap_or(tugas);
+                    let isi = tanya_model(PETUNJUK_DOKUMEN, topik)?;
+                    tulis_word(&auto, isi["teks"].as_str().unwrap_or(""))?;
+                    println!("Sudah ditulis di dokumen Word baru.");
+                    sesi.obrolan
+                        .push(format!("Pengguna: {tugas}\nAxon: sudah ditulis di Word"));
+                    return Ok(true);
+                }
                 Some("tutup_banyak") => {
                     tutup_banyak(&auto, aksi["setelah"].as_str().unwrap_or(""))?;
                     return Ok(true);
@@ -1184,6 +1523,13 @@ fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
         })();
         match hasil {
             Ok(true) => return Ok(()),
+            // Perintah cepat yang berhasil langsung selesai, tanpa memanggil model.
+            Ok(false) if lewat_kode => {
+                println!("Selesai.");
+                sesi.obrolan
+                    .push(format!("Pengguna: {tugas}\nAxon: selesai"));
+                return Ok(());
+            }
             Ok(false) => {
                 gagal = 0;
                 riwayat.push(aksi.to_string());
