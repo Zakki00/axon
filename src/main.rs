@@ -24,7 +24,7 @@ const PETUNJUK: &str = r#"Kamu Axon, agen di Windows. Setiap giliran pilih SATU 
 {"aksi":"lihat","app":"notepad|kalkulator"}
 {"aksi":"pindah_tab","nama":"nama tab Notepad yang disebut pengguna"}
 {"aksi":"tutup_banyak","setelah":"nama tab; kosong berarti semua tab"}
-{"aksi":"susun","jenis":"3kolom|3tengah_lebar|4kotak","jendela":["urut dari kiri ke kanan, atas ke bawah"]}
+{"aksi":"susun","jenis":"2kiri_lebar|3kolom|3tengah_lebar|3kiri_tinggi|4kotak","jendela":["urut dari kiri ke kanan, atas ke bawah"]}
 {"aksi":"cari","kata":"yang dicari di Google, kosong kalau hanya membuka Chrome","akun":"nama akun yang disebut pengguna, atau kosong"}
 {"aksi":"jendela","app":"terminal|notepad|kalkulator|chrome|explorer|potongan judul jendela lain","perintah":"minimize|maximize|normal|kiri|kanan|tutup|tab_baru|tutup_tab"}
 Untuk Chrome pakai "cari" (sekali saja, lalu "selesai"); jangan klik atau ketik di Chrome.
@@ -32,8 +32,9 @@ Untuk jendela lain, isi "app" dengan potongan judulnya, misalnya "Vibe-App" atau
 Daftar elemen kosong di awal tugas. Untuk menulis di Notepad, walaupun sudah terbuka, selalu mulai dengan "buka" notepad, lalu "ketik" di elemen Document.
 "Obrolan sebelumnya" berisi perintah lama. Ikuti permintaan yang masih berlaku, misalnya "jawab di Notepad".
 Pertanyaan pengetahuan dijawab sendiri. Pakai "cari" hanya kalau pengguna minta membuka atau mencari di Google atau Chrome.
-Untuk dua jendela berdampingan pakai "split". Untuk tiga atau empat jendela pakai "susun". Cukup satu kali, lalu "selesai".
+Untuk dua jendela berdampingan pakai "split". Untuk tiga atau empat jendela, atau dua jendela yang kirinya lebih lebar ("2kiri_lebar"), pakai "susun". Cukup satu kali, lalu "selesai".
 Kalau satu jendela diminta di tengah tiga bagian, pakai "3tengah_lebar".
+"3kiri_tinggi" (disebut juga nomor 7): urutan jendela = kiri penuh, kanan atas, kanan bawah.
 Jangan pakai "tutup" kecuali pengguna memintanya.
 Perhatikan "Kondisi". Aplikasi yang tertutup akan dibuka otomatis oleh "split" dan "jendela".
 Kalau sebuah aksi GAGAL, baca pesannya dan coba cara lain; jangan ulangi aksi yang sama.
@@ -44,6 +45,9 @@ Untuk menekan tombol atau menu, atau menyebutkan tombol yang ada: pakai "lihat" 
 Untuk membuka tab Notepad yang sudah ada pakai "pindah_tab"; jangan membuat atau mengetik apa pun.
 Kalau pengguna minta menghitung "di kalkulator", lakukan dengan "buka" dan "klik" sampai tombol sama dengan, walaupun kamu sudah tahu hasilnya.
 Untuk menutup banyak tab Notepad sekaligus (semua, atau semua setelah tab tertentu) pakai "tutup_banyak" satu kali. Kamu tidak perlu tahu nama tab lainnya.
+Nomor layout yang disebut pengguna (dihitung dari kiri ke kanan, lalu baris berikutnya):
+1=2sama, 2=3kiri_tinggi, 3=4kotak, 4=2sama, 5=2kiri_lebar, 6=3kolom, 7=3kiri_tinggi, 8=4kotak, 9=3tengah_lebar.
+"2sama" dikerjakan dengan "split"; bentuk lain dengan "susun". Kalau nama aplikasinya belum disebut, tanyakan lewat "selesai".
 "terminal" adalah jendela tempat pengguna mengetik perintah ini.
 Untuk mengatur jendela pakai "jendela" saja, tanpa "buka". Split screen = satu aplikasi "kiri", lainnya "kanan".
 {"aksi":"klik","nomor":1}
@@ -412,9 +416,34 @@ fn snap(jendela: &UIElement, tata_letak: u8, kotak: usize) -> Hasil<()> {
     Ok(())
 }
 
+// Nomor Snap Layout dan jumlah jendela tiap bentuk. Nomornya bisa berbeda di tiap layar,
+// jadi bisa ditimpa lewat file layout.txt berisi baris seperti: 3kolom=3
+fn tata_letak(jenis: &str) -> Hasil<(u8, usize)> {
+    let (bawaan, jumlah) = match jenis {
+        "2sama" => (4, 2),
+        "2kiri_lebar" => (5, 2),
+        "3kolom" => (6, 3),
+        "3kiri_tinggi" => (7, 3),
+        "4kotak" => (8, 4),
+        "3tengah_lebar" => (9, 3),
+        _ => return Err("Jenis susunan tidak dikenal.".into()),
+    };
+    let nomor = std::fs::read_to_string("layout.txt")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|baris| baris.split_once('='))
+        .find(|(nama, _)| nama.trim() == jenis)
+        .and_then(|(_, angka)| angka.trim().parse().ok())
+        .unwrap_or(bawaan);
+    Ok((nomor, jumlah))
+}
+
 fn posisikan(jendela: &UIElement, sisi: &str) -> Hasil<()> {
-    // Tata letak 4 = dua bagian sama besar.
-    snap(jendela, 4, if sisi == "kiri" { 1 } else { 2 })
+    snap(
+        jendela,
+        tata_letak("2sama")?.0,
+        if sisi == "kiri" { 1 } else { 2 },
+    )
 }
 
 fn atur_jendela(auto: &UIAutomation, terminal: &UIElement, app: &str, perintah: &str) -> Hasil<()> {
@@ -801,12 +830,7 @@ fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                     jendela = None;
                 }
                 Some("susun") => {
-                    let (tata_letak, jumlah) = match aksi["jenis"].as_str().unwrap_or("") {
-                        "3kolom" => (6, 3),
-                        "3tengah_lebar" => (9, 3),
-                        "4kotak" => (8, 4),
-                        _ => return Err("Jenis susunan tidak dikenal.".into()),
-                    };
+                    let (tata_letak, jumlah) = tata_letak(aksi["jenis"].as_str().unwrap_or(""))?;
                     let nama: Vec<&str> = aksi["jendela"]
                         .as_array()
                         .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
