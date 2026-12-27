@@ -16,20 +16,170 @@ const FOLDER: [&str; 6] = [
 ];
 
 // Hanya folder pribadi; folder sistem tidak pernah disentuh.
-fn akar(folder: &str) -> Hasil<Vec<PathBuf>> {
-    let rumah = PathBuf::from(env::var("USERPROFILE")?);
-    let pilih: Vec<&str> = FOLDER
-        .into_iter()
-        .filter(|f| folder.is_empty() || f.eq_ignore_ascii_case(folder))
-        .collect();
-    if pilih.is_empty() {
-        return Err(format!("Folder '{folder}' tidak diizinkan.").into());
+// "folderkuliah", "Folder Kuliah", dan "kuliah" dianggap sama.
+fn baku(nama: &str) -> String {
+    let n = nama.to_lowercase().replace(' ', "");
+    match n.strip_prefix("folder") {
+        Some(sisa) if !sisa.is_empty() => sisa.to_string(),
+        _ => n,
     }
-    Ok(pilih
+}
+
+// Salah ketik kecil: satu huruf beda, kurang, lebih, atau dua huruf tertukar.
+fn mirip(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    if a == b {
+        return true;
+    }
+    if a.len().min(b.len()) < 4 || a.len().abs_diff(b.len()) > 1 {
+        return false;
+    }
+    let awal = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let (x, y) = (&a[awal..], &b[awal..]);
+    if x.len() != y.len() {
+        let (pendek, panjang) = if x.len() < y.len() { (x, y) } else { (y, x) };
+        return *pendek == panjang[1..];
+    }
+    x[1..] == y[1..] || (x.len() > 1 && x[0] == y[1] && x[1] == y[0] && x[2..] == y[2..])
+}
+
+// Jumlah huruf yang harus diubah supaya dua nama menjadi sama.
+fn jarak(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut baris: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut diagonal = baris[0];
+        baris[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let ganti = diagonal + usize::from(x != *y);
+            diagonal = baris[j + 1];
+            baris[j + 1] = ganti.min(baris[j] + 1).min(diagonal + 1);
+        }
+    }
+    baris[b.len()]
+}
+
+// Subfolder yang paling cocok dengan nama yang disebut.
+fn anak(induk: &Path, nama: &str) -> Hasil<PathBuf> {
+    let dicari = baku(nama);
+    let semua = subfolder(induk);
+    let nilai = |p: &PathBuf| {
+        let n = baku(&p.file_name().unwrap_or_default().to_string_lossy());
+        if n == dicari {
+            0
+        } else if n.contains(&dicari) {
+            1
+        } else {
+            1 + jarak(&n, &dicari)
+        }
+    };
+    // Makin panjang namanya, makin banyak salah ketik yang dimaklumi.
+    let batas = 1 + (dicari.chars().count() / 6).max(1);
+    semua
         .iter()
+        .min_by_key(|p| nilai(p))
+        .filter(|p| nilai(p) <= batas)
+        .cloned()
+        .ok_or_else(|| {
+            let ada: Vec<String> = semua
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect();
+            format!(
+                "Di {} tidak ada folder '{nama}'. Yang ada: {}",
+                induk.display(),
+                ada.join(", ")
+            )
+            .into()
+        })
+}
+
+// `baca` = hanya melihat, jadi drive D: juga boleh. Mengubah file tetap di folder pribadi.
+fn akar(folder: &str, baca: bool) -> Hasil<Vec<PathBuf>> {
+    let rumah = PathBuf::from(env::var("USERPROFILE")?);
+    let utama: Vec<PathBuf> = FOLDER
+        .into_iter()
         .flat_map(|f| [rumah.join(f), rumah.join("OneDrive").join(f)])
         .filter(|p| p.is_dir())
-        .collect())
+        .collect();
+    if folder.is_empty() {
+        return Ok(utama);
+    }
+    let dicari = baku(folder);
+    // Drive D: hanya untuk melihat dan membuat folder baru, bukan menghapus atau memindahkan.
+    if baca
+        && matches!(
+            dicari.as_str(),
+            "d" | "d:" | "drived" | "drived:" | "diskd" | "localdiskd" | "direktorid"
+        )
+    {
+        return Ok(vec![PathBuf::from(r"D:\")]);
+    }
+    let nama_folder = |p: &Path| {
+        p.file_name()
+            .map(|n| baku(&n.to_string_lossy()))
+            .unwrap_or_default()
+    };
+    // Cukup sebut namanya: folder utama dulu, lalu subfolder sampai dua tingkat.
+    let mut lapis = utama;
+    if baca {
+        lapis.extend(subfolder(Path::new(r"D:\")));
+    }
+    let tersedia: Vec<String> = lapis
+        .iter()
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .take(40)
+        .collect();
+    for _ in 0..3 {
+        let cocok: Vec<PathBuf> = lapis
+            .iter()
+            .filter(|p| nama_folder(p) == dicari)
+            .cloned()
+            .collect();
+        if !cocok.is_empty() {
+            return Ok(cocok);
+        }
+        // Untuk melihat saja, nama yang salah ketik sedikit masih diterima.
+        if baca {
+            let dekat: Vec<PathBuf> = lapis
+                .iter()
+                .filter(|p| mirip(&nama_folder(p), &dicari))
+                .cloned()
+                .collect();
+            if !dekat.is_empty() {
+                return Ok(dekat);
+            }
+        }
+        lapis = lapis.iter().flat_map(|p| subfolder(p)).collect();
+    }
+    Err(format!(
+        "Folder '{folder}' tidak ditemukan. Yang tersedia: {}",
+        tersedia.join(", ")
+    )
+    .into())
+}
+
+// "video", "gambar", dan sejenisnya berarti jenis file, bukan bagian nama.
+fn ekstensi(jenis: &str) -> &'static [&'static str] {
+    match jenis {
+        "video" => &["mp4", "mkv", "mov", "avi", "webm"],
+        "gambar" | "foto" => &["png", "jpg", "jpeg", "gif", "bmp", "webp"],
+        "musik" | "audio" => &["mp3", "wav", "flac", "m4a"],
+        "dokumen" => &["doc", "docx", "pdf", "txt", "xls", "xlsx", "ppt", "pptx"],
+        _ => &[],
+    }
+}
+
+// Subfolder biasa (tanpa folder tersembunyi atau milik sistem).
+fn subfolder(induk: &Path) -> Vec<PathBuf> {
+    fs::read_dir(induk)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|i| i.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|i| !i.file_name().to_string_lossy().starts_with(['.', '$']))
+        .map(|i| i.path())
+        .collect()
 }
 
 // Menelusuri isi folder sampai tiga tingkat.
@@ -47,19 +197,102 @@ fn telusuri(folder: &Path, tingkat: u8, hasil: &mut Vec<PathBuf>) {
     }
 }
 
-fn cari(nama: &str, folder: &str) -> Hasil<Vec<PathBuf>> {
+fn cari(nama: &str, folder: &str, baca: bool) -> Hasil<Vec<PathBuf>> {
     let mut semua = Vec::new();
-    for a in akar(folder)? {
+    for a in akar(folder, baca)? {
         telusuri(&a, 0, &mut semua);
     }
     let dicari = nama.to_lowercase();
+    let jenis = ekstensi(&dicari);
     semua.retain(|p| {
-        p.file_name()
-            .is_some_and(|n| n.to_string_lossy().to_lowercase().contains(&dicari))
+        if jenis.is_empty() {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().to_lowercase().contains(&dicari))
+        } else {
+            p.extension()
+                .is_some_and(|e| jenis.contains(&e.to_string_lossy().to_lowercase().as_str()))
+        }
     });
     // Yang terbaru di atas.
     semua.sort_by_key(|p| std::cmp::Reverse(p.metadata().and_then(|m| m.modified()).ok()));
     Ok(semua)
+}
+
+// Membuka folder saja (tanpa mengubah apa pun), jadi drive D: juga boleh dicari.
+fn buka_folder(nama: &str) -> Hasil<String> {
+    // "a > b > c": cari a dulu, lalu turun satu per satu.
+    let mut bagian = nama
+        .split(['>', '\\', '/'])
+        .map(str::trim)
+        .filter(|b| !b.is_empty());
+    let dicari = bagian.next().unwrap_or("").to_lowercase();
+    if dicari.is_empty() {
+        return Err("Sebutkan nama foldernya.".into());
+    }
+    let mut antre: Vec<(PathBuf, u8)> = akar("", true)?.into_iter().map(|p| (p, 0)).collect();
+    antre.push((PathBuf::from(r"D:\"), 0));
+    let mut cocok = Vec::new();
+    while let Some((induk, tingkat)) = antre.pop() {
+        for isi in fs::read_dir(induk).into_iter().flatten().flatten() {
+            let n = isi.file_name().to_string_lossy().to_lowercase();
+            if !isi.file_type().is_ok_and(|t| t.is_dir()) || n.starts_with(['.', '$']) {
+                continue;
+            }
+            if n.contains(&dicari) || mirip(&baku(&n), &baku(&dicari)) {
+                cocok.push(isi.path());
+            }
+            if tingkat < 2 && n != "node_modules" && n != "target" {
+                antre.push((isi.path(), tingkat + 1));
+            }
+        }
+    }
+    // Nama yang sama (atau salah ketik kecil) didahulukan.
+    let persis: Vec<PathBuf> = cocok
+        .iter()
+        .filter(|p| {
+            mirip(
+                &baku(&p.file_name().unwrap_or_default().to_string_lossy()),
+                &baku(&dicari),
+            )
+        })
+        .cloned()
+        .collect();
+    let ada_persis = !persis.is_empty();
+    if ada_persis {
+        cocok = persis;
+    }
+    if cocok.is_empty() {
+        return Err(format!("Folder '{nama}' tidak ditemukan.").into());
+    }
+    let pilihan = if ada_persis && cocok.len() == 1 {
+        0
+    } else {
+        if !ada_persis {
+            println!("Tidak ada folder bernama persis '{dicari}'. Yang mengandung nama itu:");
+        }
+        for (i, p) in cocok.iter().take(20).enumerate() {
+            println!("{:>2}. {}", i + 1, p.display());
+        }
+        let nomor: usize = tanya("Buka nomor berapa? (0 = bukan itu)")?.parse()?;
+        if nomor == 0 {
+            return Err(format!("Folder bernama persis '{dicari}' tidak ada.").into());
+        }
+        nomor - 1
+    };
+    let mut p = cocok.get(pilihan).ok_or("Nomor tidak ada.")?.clone();
+    for lanjut in bagian {
+        p = anak(&p, lanjut)?;
+    }
+    Command::new("explorer.exe").arg(&p).spawn()?;
+    println!("Membuka {}", p.display());
+    Ok(format!("folder dibuka: {}", p.display()))
+}
+
+fn tunjukkan(folder: Option<&Path>) -> Hasil<()> {
+    if let Some(p) = folder {
+        Command::new("explorer.exe").arg(p).spawn()?;
+    }
+    Ok(())
 }
 
 fn tampilkan(daftar: &[PathBuf]) {
@@ -81,11 +314,11 @@ fn tanya(pertanyaan: &str) -> Hasil<String> {
 }
 
 // Satu file saja; kalau ada beberapa yang cocok, pengguna memilih.
-fn satu(nama: &str, folder: &str) -> Hasil<PathBuf> {
+fn satu(nama: &str, folder: &str, baca: bool) -> Hasil<PathBuf> {
     if nama.trim().is_empty() {
         return Err("Sebutkan nama filenya.".into());
     }
-    let mut daftar = cari(nama, folder)?;
+    let mut daftar = cari(nama, folder, baca)?;
     match daftar.len() {
         0 => Err(format!("File '{nama}' tidak ditemukan.").into()),
         1 => Ok(daftar.remove(0)),
@@ -144,18 +377,71 @@ fn isi_dialog(jalur: &Path) -> Hasil<()> {
     Ok(())
 }
 
-pub fn jalankan(aksi: &Value) -> Hasil<()> {
+/// Mengembalikan ringkasan hasil supaya model tahu apa yang terjadi.
+pub fn jalankan(aksi: &Value) -> Hasil<String> {
     let ambil = |k: &str| aksi[k].as_str().unwrap_or("").trim().to_string();
     let (nama, folder) = (ambil("nama"), ambil("folder"));
 
+    // Kalau menanyakan isi sebuah folder, foldernya juga ditampilkan di Explorer.
+    if !folder.is_empty() && matches!(ambil("op").as_str(), "daftar" | "cari" | "info") {
+        if let Some(p) = akar(&folder, true)?.first() {
+            Command::new("explorer.exe").arg(p).spawn()?;
+        }
+    }
+
     match ambil("op").as_str() {
+        "buat_folder" => {
+            if nama.is_empty() || nama.contains(['\\', '/', ':', '.']) {
+                return Err("Nama folder tidak valid.".into());
+            }
+            let induk = if folder.is_empty() {
+                "Downloads"
+            } else {
+                &folder
+            };
+            let p = akar(induk, true)?
+                .into_iter()
+                .next()
+                .ok_or("Folder induk tidak ada.")?
+                .join(&nama);
+            fs::create_dir(&p)?;
+            println!("Folder dibuat: {}", p.display());
+            tunjukkan(p.parent())?;
+        }
         "daftar" | "cari" => {
-            let daftar = cari(&nama, &folder)?;
+            let daftar = cari(&nama, &folder, true)?;
+            let dalam: Vec<String> = match akar(&folder, true)?.first() {
+                Some(induk) if !folder.is_empty() && nama.is_empty() => subfolder(induk)
+                    .iter()
+                    .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if !dalam.is_empty() {
+                println!("{} folder: {}", dalam.len(), dalam.join(", "));
+            }
+            // Tidak ada file yang cocok: mungkin yang dimaksud folder.
+            if daftar.is_empty() && !nama.is_empty() {
+                return buka_folder(&nama);
+            }
             println!("{} file ditemukan.", daftar.len());
             tampilkan(&daftar);
+            // Hanya nama file (bukan isi atau alamat lengkap) yang diteruskan ke model.
+            let nama: Vec<String> = daftar
+                .iter()
+                .take(30)
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect();
+            return Ok(format!(
+                "{} folder: {}. {} file (termasuk di subfolder): {}",
+                dalam.len(),
+                dalam.join(" ; "),
+                daftar.len(),
+                nama.join(" ; ")
+            ));
         }
         "info" => {
-            let daftar = cari(&nama, &folder)?;
+            let daftar = cari(&nama, &folder, true)?;
             let mut jenis = std::collections::BTreeMap::new();
             let mut total = 0;
             for p in &daftar {
@@ -175,26 +461,30 @@ pub fn jalankan(aksi: &Value) -> Hasil<()> {
             println!("Lima terbesar:");
             tampilkan(&besar);
         }
+        "buka_folder" => return buka_folder(&nama),
         "buka" => {
-            let p = satu(&nama, &folder)?;
+            let p = satu(&nama, &folder, true)?;
             Command::new("explorer.exe").arg(&p).spawn()?;
         }
-        "isi_dialog" => isi_dialog(&satu(&nama, &folder)?)?,
+        "isi_dialog" => isi_dialog(&satu(&nama, &folder, false)?)?,
         "hapus" => {
-            let p = satu(&nama, &folder)?;
+            let p = satu(&nama, &folder, false)?;
             if setuju(&format!("Pindahkan {} ke Recycle Bin?", p.display()))? {
                 ke_recycle_bin(&p)?;
+                tunjukkan(p.parent())?;
                 println!("Sudah di Recycle Bin.");
+            } else {
+                return Ok("dibatalkan pengguna".into());
             }
         }
         op @ ("ubah_nama" | "pindah") => {
-            let asal = satu(&nama, &folder)?;
+            let asal = satu(&nama, &folder, false)?;
             let tujuan = if op == "pindah" {
                 let t = ambil("tujuan");
                 if t.is_empty() {
                     return Err("Sebutkan folder tujuannya.".into());
                 }
-                let induk = akar(&t)?
+                let induk = akar(&t, false)?
                     .into_iter()
                     .next()
                     .ok_or("Folder tujuan tidak ada.")?;
@@ -219,10 +509,13 @@ pub fn jalankan(aksi: &Value) -> Hasil<()> {
                     fs::copy(&asal, &tujuan)?;
                     fs::remove_file(&asal)?;
                 }
+                tunjukkan(tujuan.parent())?;
                 println!("Selesai.");
+            } else {
+                return Ok("dibatalkan pengguna".into());
             }
         }
         lain => return Err(format!("Operasi file tidak dikenal: {lain}").into()),
     }
-    Ok(())
+    Ok("berhasil".into())
 }
