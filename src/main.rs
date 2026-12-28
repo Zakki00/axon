@@ -31,7 +31,7 @@ const PETUNJUK: &str = r#"Kamu Axon, agen di Windows. Setiap giliran pilih SATU 
 {"aksi":"tombol_word","nama":"nama tombol Word dalam bahasa Inggris, misalnya Bold, Center, Table"}
 {"aksi":"atur_word","margin_cm":{"kiri":4,"atas":4,"kanan":3,"bawah":3},"kertas":"A4","orientasi":"potret|lanskap","spasi":1.5,"font":"Times New Roman","ukuran":12,"perataan":"kiri|tengah|kanan|rata","nomor_halaman":true}
 {"aksi":"gambar_word","file":"nama file gambar","lebar_cm":12,"keterangan":""}
-{"aksi":"berkas","op":"daftar|cari|info|buka|buka_folder|buat_folder|hapus|ubah_nama|pindah|isi_dialog","nama":"sebagian nama file, atau jenisnya: video|gambar|musik|dokumen; boleh kosong untuk daftar dan info","folder":"nama folder apa adanya seperti disebut pengguna, atau kosong","tujuan":"folder tujuan untuk pindah","baru":"nama baru"}
+{"aksi":"berkas","op":"daftar|cari|info|buka|buka_folder|buka_vscode|buat_folder|hapus|ubah_nama|pindah|isi_dialog","nama":"sebagian nama file, atau jenisnya: video|gambar|musik|dokumen; boleh kosong untuk daftar dan info","folder":"nama folder apa adanya seperti disebut pengguna, atau kosong","tujuan":"folder tujuan untuk pindah","baru":"nama baru"}
 {"aksi":"tanya","layanan":"claude|chatgpt|gemini|google","teks":"pertanyaan"}
 {"aksi":"cari","kata":"yang dicari di Google, kosong kalau hanya membuka Chrome","akun":"nama akun yang disebut pengguna, atau kosong"}
 {"aksi":"jendela","app":"terminal|notepad|kalkulator|chrome|explorer|potongan judul jendela lain","perintah":"minimize|maximize|normal|kiri|kanan|tutup|tab_baru|tutup_tab"}
@@ -69,6 +69,8 @@ Kalau sebuah nama tidak ditemukan dan pesan gagal menyebut pilihan yang tersedia
 Drive D: ada. Untuk membuat folder di sana isi "folder" dengan "D". Jangan menyatakan sebuah drive atau folder tidak ada kecuali hasil aksi mengatakannya.
 Folder bertingkat ditulis utuh di "nama" dengan ">", misalnya "kuliah > desain proses bisnis".
 "Kalau tidak ada, buat": cari dulu dengan "buka_folder"; kalau gagal, lanjutkan dengan "buat_folder". Laporkan alamat folder persis seperti di "Hasil".
+Untuk membuka project atau folder di VS Code pakai "berkas" op "buka_vscode" dengan "nama" foldernya, satu kali.
+Untuk ukuran folder atau project pakai "berkas" op "info" dengan "folder" berisi namanya, lalu "selesai" yang menyebut angkanya.
 "terminal" adalah jendela tempat pengguna mengetik perintah ini.
 Untuk mengatur jendela pakai "jendela" saja, tanpa "buka". Split screen = satu aplikasi "kiri", lainnya "kanan".
 {"aksi":"klik","nomor":1}
@@ -201,7 +203,10 @@ fn tanya_model(petunjuk: &str, isi_pesan: &str) -> Hasil<Value> {
 
 // Membuka aplikasi terpasang lewat daftar menu Start, lalu menunggu jendelanya.
 fn buka_terpasang(auto: &UIAutomation, app: &str) -> Hasil<UIElement> {
-    let dicari = app.trim().to_lowercase();
+    let mut dicari = app.trim().to_lowercase();
+    if matches!(dicari.replace(' ', "").as_str(), "vscode" | "vsc" | "code") {
+        dicari = "visual studio code".into();
+    }
     // Kalau sudah terbuka, pakai yang itu.
     if let Ok(jendela) = cari_judul(auto, &dicari) {
         jendela.set_focus()?;
@@ -274,28 +279,50 @@ fn kata(teks: &str) -> String {
 
 // Cari jendela yang sedang terbuka berdasarkan potongan judulnya.
 fn cari_judul(auto: &UIAutomation, judul: &str) -> Hasil<UIElement> {
-    let dicari = judul.trim().to_lowercase();
+    let mut dicari = judul.trim().to_lowercase();
+    if matches!(dicari.replace(' ', "").as_str(), "vscode" | "vsc") {
+        dicari = "visual studio code".into();
+    }
     if dicari.is_empty() {
         return Err("Judul jendela kosong.".into());
     }
     let walker = auto.get_control_view_walker()?;
     let mut jendela = walker.get_first_child(&auto.get_root_element()?);
+    // Kalau beberapa cocok: hindari terminal yang dipisah, lalu pilih yang paling besar.
+    let mut terbaik: Option<((bool, i64), UIElement)> = None;
     while let Ok(j) = jendela {
-        if kata(&j.get_name()?).contains(&kata(&dicari)) {
-            return Ok(j);
+        let nama = j.get_name()?;
+        if kata(&nama).contains(&kata(&dicari)) {
+            let kecil = nama.to_lowercase();
+            let terminal = ["powershell", "cmd", "bash", "rustup", "node", "python"]
+                .iter()
+                .any(|a| kecil.starts_with(&format!("{a} - ")));
+            let luas = j
+                .get_bounding_rectangle()
+                .map(|k| {
+                    (k.get_right() - k.get_left()) as i64 * (k.get_bottom() - k.get_top()) as i64
+                })
+                .unwrap_or(0);
+            let nilai = (!terminal, luas);
+            if terbaik.as_ref().is_none_or(|(lama, _)| nilai > *lama) {
+                terbaik = Some((nilai, j.clone()));
+            }
         }
         jendela = walker.get_next_sibling(&j);
     }
-    Err(format!("Tidak ada jendela berjudul '{judul}'.").into())
+    terbaik
+        .map(|(_, j)| j)
+        .ok_or_else(|| format!("Tidak ada jendela berjudul '{judul}'.").into())
 }
 
 // Yang diingat selama program berjalan.
 #[derive(Default)]
 struct Sesi {
     obrolan: Vec<String>,
-    membuka: bool,          // ada aplikasi atau folder yang baru dibuka
-    atur_sendiri: bool,     // pengguna sedang mengatur jendela sendiri
-    profil: Option<String>, // folder profil Chrome yang terakhir dipilih
+    sasaran: Option<String>, // judul jendela yang harus ditaruh di kiri
+    membuka: bool,           // ada aplikasi atau folder yang baru dibuka
+    atur_sendiri: bool,      // pengguna sedang mengatur jendela sendiri
+    profil: Option<String>,  // folder profil Chrome yang terakhir dipilih
 }
 
 // Membuka Chrome di profil yang dipilih. Daftar akun tidak dikirim ke model.
@@ -1190,7 +1217,7 @@ fn tanya_layanan(layanan: &str, teks: &str) -> Hasil<()> {
 }
 
 // Aturan global: aplikasi yang dikerjakan di kiri (besar), terminal di kanan (kecil).
-fn rapikan_layar(hwnd_terminal: isize, membuka: bool) -> Hasil<()> {
+fn rapikan_layar(hwnd_terminal: isize, membuka: bool, sasaran: Option<&str>) -> Hasil<()> {
     thread::sleep(Duration::from_millis(600));
     let mut hwnd_app = unsafe { GetForegroundWindow() };
     // Kalau ada yang dibuka, tunggu sampai jendelanya benar-benar muncul.
@@ -1202,10 +1229,21 @@ fn rapikan_layar(hwnd_terminal: isize, membuka: bool) -> Hasil<()> {
         hwnd_app = unsafe { GetForegroundWindow() };
     }
     thread::sleep(Duration::from_millis(600));
+    let auto = UIAutomation::new()?;
+    // Project VS Code: cari jendela editornya, jangan hanya yang paling depan.
+    if let Some(judul) = sasaran {
+        let judul = format!("{judul} visual studio code");
+        for _ in 0..25 {
+            if let Ok(j) = cari_judul(&auto, &judul) {
+                hwnd_app = j.get_native_window_handle()?.into();
+                break;
+            }
+            thread::sleep(Duration::from_millis(400));
+        }
+    }
     if hwnd_app == hwnd_terminal || hwnd_app == 0 {
         return Ok(());
     }
-    let auto = UIAutomation::new()?;
     let terminal = auto.element_from_handle(Handle::from(hwnd_terminal))?;
     let app = auto.element_from_handle(Handle::from(hwnd_app))?;
     let layar = unsafe { GetSystemMetrics(0) };
@@ -1302,6 +1340,23 @@ fn jalur_cepat(tugas: &str) -> Option<Value> {
     }
     let kalimat = kata.join(" ");
 
+    // "buka [project|folder] X di vscode"
+    if let Some(sisa) = kalimat
+        .strip_prefix("buka ")
+        .or_else(|| kalimat.strip_prefix("buak "))
+    {
+        for akhir in [" di vscode", " di vs code", " di visual studio code"] {
+            if let Some(mut nama) = sisa.strip_suffix(akhir) {
+                for awal in ["project ", "projek ", "folder "] {
+                    nama = nama.strip_prefix(awal).unwrap_or(nama);
+                }
+                if nama.split_whitespace().any(|k| matches!(k, "itu" | "ini")) {
+                    return None;
+                }
+                return Some(json!({ "aksi": "berkas", "op": "buka_vscode", "nama": nama }));
+            }
+        }
+    }
     // "buka folder X" atau "cari folder X [dan buka foldernya]"
     if let Some(sisa) = ["buka folder ", "buak folder ", "cari folder "]
         .iter()
@@ -1311,7 +1366,12 @@ fn jalur_cepat(tugas: &str) -> Option<Value> {
         let sisa = sisa
             .replace(" terus ke folder ", " > ")
             .replace(" lalu ke folder ", " > ");
-        let nama = sisa.split(" dan buka").next().unwrap_or(&sisa).trim();
+        let mut nama = sisa.split(" dan buka").next().unwrap_or(&sisa).trim();
+        // Sebutan drive dibuang; semua drive memang dicari. Kalimat bersyarat ke model.
+        if !nama.contains("kalau") {
+            nama = nama.split(" di drive ").next().unwrap_or(nama);
+            nama = nama.split(" di dive ").next().unwrap_or(nama).trim();
+        }
         if (nama.contains('>') || nama.split_whitespace().count() <= 4) && !nama.contains(" di ") {
             return Some(json!({ "aksi": "berkas", "op": "buka_folder", "nama": nama }));
         }
@@ -1474,7 +1534,7 @@ fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
         let diulang = matches!(
             aksi["aksi"].as_str(),
             Some("jendela" | "cari" | "split" | "lihat" | "pindah_tab" | "berkas")
-        ) && riwayat.last() == Some(&aksi.to_string());
+        ) && riwayat.contains(&aksi.to_string());
         if diulang {
             println!("Selesai.");
             sesi.obrolan
@@ -1502,8 +1562,12 @@ fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                 Some("buka" | "cari" | "berkas" | "tulis_word" | "tanya")
             );
             sesi.atur_sendiri |= matches!(
+                aksi["perintah"].as_str(),
+                Some("kiri" | "kanan" | "maximize" | "minimize" | "normal")
+            );
+            sesi.atur_sendiri |= matches!(
                 aksi["aksi"].as_str(),
-                Some("split" | "susun" | "jendela" | "tutup_semua" | "tutup_banyak")
+                Some("split" | "susun" | "tutup_semua" | "tutup_banyak")
             );
             match aksi["aksi"].as_str() {
                 Some("buka") => {
@@ -1585,7 +1649,7 @@ fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                     return Ok(true);
                 }
                 Some("berkas") => {
-                    let diminta = ["buat", "bikin"]
+                    let diminta = ["buat", "bikin", "baut"]
                         .iter()
                         .any(|k| tugas.to_lowercase().contains(k));
                     // Tidak diminta? Minta izin dulu, bukan langsung ditolak.
@@ -1604,6 +1668,9 @@ fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                     }
                     let hasil = berkas::jalankan(&aksi)?;
                     riwayat.push(format!("Hasil: {hasil}"));
+                    if aksi["op"] == "buka_vscode" {
+                        sesi.sasaran = hasil.rsplit('\\').next().map(String::from);
+                    }
                     let catatan =
                         format!("Pengguna: {tugas}\nAxon menjalankan: {aksi}\nHasil: {hasil}");
                     sesi.obrolan.push(catatan);
@@ -1726,6 +1793,11 @@ fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
             Err(e) => {
                 gagal += 1;
                 println!("Gagal: {e}");
+                // Pencarian folder sudah mencakup salah ketik; model hanya akan menebak.
+                if lewat_kode && aksi["op"] == "buka_folder" {
+                    catat(&format!("GAGAL: {e}"));
+                    return Ok(());
+                }
                 catat(&format!("GAGAL: {e}"));
                 if gagal >= 3 {
                     return Err("Tiga kali gagal berturut-turut, berhenti.".into());
@@ -1761,13 +1833,16 @@ fn main() -> Hasil<()> {
                 let hwnd_terminal = unsafe { GetForegroundWindow() };
                 sesi.atur_sendiri = false;
                 sesi.membuka = false;
+                sesi.sasaran = None;
                 let hasil = match tugas.strip_prefix("jawab soal ") {
                     Some(nama) => soal::jalankan(nama.trim()),
                     None => kerjakan(tugas, &mut sesi),
                 };
                 kursor::sembunyikan();
                 if hasil.is_ok() && !sesi.atur_sendiri {
-                    if let Err(e) = rapikan_layar(hwnd_terminal, sesi.membuka) {
+                    if let Err(e) =
+                        rapikan_layar(hwnd_terminal, sesi.membuka, sesi.sasaran.as_deref())
+                    {
                         println!("Layar tidak diatur: {e}");
                     }
                 }

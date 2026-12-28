@@ -18,7 +18,21 @@ const FOLDER: [&str; 6] = [
 // Hanya folder pribadi; folder sistem tidak pernah disentuh.
 // "folderkuliah", "Folder Kuliah", dan "kuliah" dianggap sama.
 fn baku(nama: &str) -> String {
-    let n = nama.to_lowercase().replace(' ', "");
+    // Spasi dan tanda hubung diabaikan; huruf yang diulang tiga kali atau lebih dianggap satu.
+    let huruf: Vec<char> = nama
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    let mut n = String::new();
+    for kelompok in huruf.chunk_by(|x, y| x == y) {
+        let ambil = if kelompok.len() >= 3 {
+            1
+        } else {
+            kelompok.len()
+        };
+        n.extend(kelompok.iter().take(ambil));
+    }
     match n.strip_prefix("folder") {
         Some(sisa) if !sisa.is_empty() => sisa.to_string(),
         _ => n,
@@ -105,6 +119,12 @@ fn akar(folder: &str, baca: bool) -> Hasil<Vec<PathBuf>> {
     if folder.is_empty() {
         return Ok(utama);
     }
+    // Alamat lengkap di drive D: boleh untuk melihat.
+    let penuh = Path::new(folder);
+    if baca && folder.to_lowercase().starts_with("d:\\") && penuh.is_dir() && !folder.contains("..")
+    {
+        return Ok(vec![penuh.to_path_buf()]);
+    }
     let dicari = baku(folder);
     // Drive D: hanya untuk melihat dan membuat folder baru, bukan menghapus atau memindahkan.
     if baca
@@ -114,6 +134,14 @@ fn akar(folder: &str, baca: bool) -> Hasil<Vec<PathBuf>> {
         )
     {
         return Ok(vec![PathBuf::from(r"D:\")]);
+    }
+    if baca
+        && matches!(
+            dicari.as_str(),
+            "c" | "c:" | "drivec" | "drivec:" | "diskc" | "localdiskc"
+        )
+    {
+        return Ok(vec![PathBuf::from(r"C:\")]);
     }
     let nama_folder = |p: &Path| {
         p.file_name()
@@ -182,6 +210,62 @@ fn subfolder(induk: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+// Total ukuran dan jumlah file, sampai folder terdalam.
+fn ukuran(folder: &Path) -> (u64, u64) {
+    let mut total = (0, 0);
+    for isi in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let Ok(jenis) = isi.file_type() else { continue };
+        if jenis.is_dir() {
+            let (b, n) = ukuran(&isi.path());
+            total = (total.0 + b, total.1 + n);
+        } else if jenis.is_file() {
+            total = (
+                total.0 + isi.metadata().map(|m| m.len()).unwrap_or(0),
+                total.1 + 1,
+            );
+        }
+    }
+    total
+}
+
+fn info_folder(nama: &str) -> Hasil<String> {
+    let induk = akar(nama, true)?
+        .into_iter()
+        .next()
+        .ok_or("Folder tidak ditemukan.")?;
+    println!("Menghitung {}...", induk.display());
+    let mb = |b: u64| b as f64 / 1_048_576.0;
+    let (total, jumlah) = ukuran(&induk);
+    println!("Total {:.1} MB, {jumlah} file.", mb(total));
+
+    // Rincian per subfolder, yang terbesar di atas.
+    let mut rinci: Vec<(u64, String)> = fs::read_dir(&induk)?
+        .flatten()
+        .filter(|i| i.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|i| {
+            (
+                ukuran(&i.path()).0,
+                i.file_name().to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    rinci.sort_by_key(|r| std::cmp::Reverse(r.0));
+    let baris: Vec<String> = rinci
+        .iter()
+        .take(5)
+        .map(|(b, n)| format!("{n}: {:.1} MB", mb(*b)))
+        .collect();
+    for b in &baris {
+        println!("  {b}");
+    }
+    Ok(format!(
+        "Ukuran {}: {:.1} MB, {jumlah} file. Terbesar: {}",
+        induk.display(),
+        mb(total),
+        baris.join(", ")
+    ))
+}
+
 // Menelusuri isi folder sampai tiga tingkat.
 fn telusuri(folder: &Path, tingkat: u8, hasil: &mut Vec<PathBuf>) {
     for isi in fs::read_dir(folder).into_iter().flatten().flatten() {
@@ -219,7 +303,22 @@ fn cari(nama: &str, folder: &str, baca: bool) -> Hasil<Vec<PathBuf>> {
 }
 
 // Membuka folder saja (tanpa mengubah apa pun), jadi drive D: juga boleh dicari.
-fn buka_folder(nama: &str) -> Hasil<String> {
+// Lokasi Code.exe; dipanggil langsung, tidak lewat cmd.
+fn vscode() -> Hasil<PathBuf> {
+    ["LOCALAPPDATA", "ProgramFiles"]
+        .iter()
+        .filter_map(|v| env::var(v).ok())
+        .flat_map(|d| {
+            [
+                PathBuf::from(&d).join(r"Programs\Microsoft VS Code\Code.exe"),
+                PathBuf::from(&d).join(r"Microsoft VS Code\Code.exe"),
+            ]
+        })
+        .find(|p| p.exists())
+        .ok_or_else(|| "Code.exe (VS Code) tidak ditemukan.".into())
+}
+
+fn buka_folder(nama: &str, di_vscode: bool) -> Hasil<String> {
     // "a > b > c": cari a dulu, lalu turun satu per satu.
     let mut bagian = nama
         .split(['>', '\\', '/'])
@@ -231,6 +330,7 @@ fn buka_folder(nama: &str) -> Hasil<String> {
     }
     let mut antre: Vec<(PathBuf, u8)> = akar("", true)?.into_iter().map(|p| (p, 0)).collect();
     antre.push((PathBuf::from(r"D:\"), 0));
+    antre.push((PathBuf::from(r"C:\"), 0));
     let mut cocok = Vec::new();
     while let Some((induk, tingkat)) = antre.pop() {
         for isi in fs::read_dir(induk).into_iter().flatten().flatten() {
@@ -238,10 +338,10 @@ fn buka_folder(nama: &str) -> Hasil<String> {
             if !isi.file_type().is_ok_and(|t| t.is_dir()) || n.starts_with(['.', '$']) {
                 continue;
             }
-            if n.contains(&dicari) || mirip(&baku(&n), &baku(&dicari)) {
+            if baku(&n).contains(&baku(&dicari)) || mirip(&baku(&n), &baku(&dicari)) {
                 cocok.push(isi.path());
             }
-            if tingkat < 2 && n != "node_modules" && n != "target" {
+            if tingkat < 2 && !matches!(n.as_str(), "node_modules" | "target" | "windows") {
                 antre.push((isi.path(), tingkat + 1));
             }
         }
@@ -273,7 +373,13 @@ fn buka_folder(nama: &str) -> Hasil<String> {
         for (i, p) in cocok.iter().take(20).enumerate() {
             println!("{:>2}. {}", i + 1, p.display());
         }
-        let nomor: usize = tanya("Buka nomor berapa? (0 = bukan itu)")?.parse()?;
+        let jawab = tanya("Buka nomor berapa? (0 = bukan itu)")?.to_lowercase();
+        // "iya" berarti yang pertama; jawaban lain yang bukan angka berarti bukan.
+        let nomor: usize = match jawab.split_whitespace().next() {
+            Some("iya" | "ya" | "y") => 1,
+            Some(angka) => angka.parse().unwrap_or(0),
+            None => 0,
+        };
         if nomor == 0 {
             return Err(format!("Folder bernama persis '{dicari}' tidak ada.").into());
         }
@@ -283,14 +389,46 @@ fn buka_folder(nama: &str) -> Hasil<String> {
     for lanjut in bagian {
         p = anak(&p, lanjut)?;
     }
-    Command::new("explorer.exe").arg(&p).spawn()?;
+    if di_vscode {
+        Command::new(vscode()?)
+            .arg(&p)
+            .env_remove("AXON_API_KEY")
+            .spawn()?;
+    } else {
+        di_explorer(&p)?;
+    }
     println!("Membuka {}", p.display());
     Ok(format!("folder dibuka: {}", p.display()))
 }
 
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SetForegroundWindow(jendela: isize) -> i32;
+}
+
+// Memakai jendela File Explorer yang sudah ada; baru membuat jendela kalau belum ada.
+fn di_explorer(folder: &Path) -> Hasil<()> {
+    let skrip = "$w = @((New-Object -ComObject Shell.Application).Windows() | \
+        Where-Object { $_.FullName -like '*explorer.exe' }); \
+        if ($w.Count) { $w[0].Navigate2($env:AXON_JALUR); $w[0].HWND } \
+        else { Start-Process explorer.exe ('\"' + $env:AXON_JALUR + '\"') }";
+    let hasil = Command::new("powershell")
+        .args(["-NoProfile", "-Command", skrip])
+        .env("AXON_JALUR", folder)
+        .env_remove("AXON_API_KEY")
+        .output()?;
+    if let Ok(hwnd) = String::from_utf8_lossy(&hasil.stdout)
+        .trim()
+        .parse::<isize>()
+    {
+        unsafe { SetForegroundWindow(hwnd) };
+    }
+    Ok(())
+}
+
 fn tunjukkan(folder: Option<&Path>) -> Hasil<()> {
     if let Some(p) = folder {
-        Command::new("explorer.exe").arg(p).spawn()?;
+        di_explorer(p)?;
     }
     Ok(())
 }
@@ -385,12 +523,17 @@ pub fn jalankan(aksi: &Value) -> Hasil<String> {
     // Kalau menanyakan isi sebuah folder, foldernya juga ditampilkan di Explorer.
     if !folder.is_empty() && matches!(ambil("op").as_str(), "daftar" | "cari" | "info") {
         if let Some(p) = akar(&folder, true)?.first() {
-            Command::new("explorer.exe").arg(p).spawn()?;
+            di_explorer(p)?;
         }
     }
 
     match ambil("op").as_str() {
         "buat_folder" => {
+            let nama = if nama.is_empty() {
+                ambil("baru")
+            } else {
+                nama.clone()
+            };
             if nama.is_empty() || nama.contains(['\\', '/', ':', '.']) {
                 return Err("Nama folder tidak valid.".into());
             }
@@ -422,7 +565,7 @@ pub fn jalankan(aksi: &Value) -> Hasil<String> {
             }
             // Tidak ada file yang cocok: mungkin yang dimaksud folder.
             if daftar.is_empty() && !nama.is_empty() {
-                return buka_folder(&nama);
+                return buka_folder(&nama, false);
             }
             println!("{} file ditemukan.", daftar.len());
             tampilkan(&daftar);
@@ -439,6 +582,14 @@ pub fn jalankan(aksi: &Value) -> Hasil<String> {
                 daftar.len(),
                 nama.join(" ; ")
             ));
+        }
+        // Ukuran sebuah folder: nama folder bisa datang di "nama" atau "folder".
+        "info"
+            if ekstensi(&nama.to_lowercase()).is_empty()
+                && !(nama.is_empty() && folder.is_empty()) =>
+        {
+            let target = if folder.is_empty() { &nama } else { &folder };
+            return info_folder(target);
         }
         "info" => {
             let daftar = cari(&nama, &folder, true)?;
@@ -461,7 +612,8 @@ pub fn jalankan(aksi: &Value) -> Hasil<String> {
             println!("Lima terbesar:");
             tampilkan(&besar);
         }
-        "buka_folder" => return buka_folder(&nama),
+        "buka_folder" => return buka_folder(&nama, false),
+        "buka_vscode" => return buka_folder(&nama, true),
         "buka" => {
             let p = satu(&nama, &folder, true)?;
             Command::new("explorer.exe").arg(&p).spawn()?;
