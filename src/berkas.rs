@@ -391,6 +391,7 @@ fn buka_folder(nama: &str, di_vscode: bool) -> Hasil<String> {
     }
     if di_vscode {
         Command::new(vscode()?)
+            .arg("-n")
             .arg(&p)
             .env_remove("AXON_API_KEY")
             .spawn()?;

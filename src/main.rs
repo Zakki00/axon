@@ -320,6 +320,7 @@ fn cari_judul(auto: &UIAutomation, judul: &str) -> Hasil<UIElement> {
 struct Sesi {
     obrolan: Vec<String>,
     sasaran: Option<String>, // judul jendela yang harus ditaruh di kiri
+    susunan: Option<(String, Vec<String>)>, // split terakhir: bentuk dan jendelanya
     membuka: bool,           // ada aplikasi atau folder yang baru dibuka
     atur_sendiri: bool,      // pengguna sedang mengatur jendela sendiri
     profil: Option<String>,  // folder profil Chrome yang terakhir dipilih
@@ -522,6 +523,17 @@ fn atur_jendela(auto: &UIAutomation, terminal: &UIElement, app: &str, perintah: 
     } else {
         jendela_untuk(auto, terminal, app)?
     };
+    // Jendela tempat Axon berjalan tidak boleh ditutup, apa pun sebutannya.
+    if matches!(perintah, "tutup" | "tutup_tab") {
+        let ini: isize = jendela.get_native_window_handle()?.into();
+        let milik: isize = terminal.get_native_window_handle()?.into();
+        if ini == milik {
+            return Err(
+                "Itu jendela tempat Axon berjalan, tidak ditutup. Tutup sendiri kalau memang mau."
+                    .into(),
+            );
+        }
+    }
     if matches!(perintah, "kiri" | "kanan") {
         return posisikan(&jendela, perintah);
     }
@@ -1389,13 +1401,24 @@ fn jalur_cepat(tugas: &str) -> Option<Value> {
         );
     }
     // "split [screen] A dan B"
-    if let Some(sisa) = kalimat
-        .strip_prefix("split screen ")
-        .or_else(|| kalimat.strip_prefix("split "))
-    {
+    if let Some(mut sisa) = kalimat.strip_prefix("split ") {
+        // Buang kata "screen" dan salah ketiknya: scren, scnre, scrn.
+        if let Some((pertama, lanjut)) = sisa.split_once(' ') {
+            if pertama.len() <= 7 && pertama.starts_with("sc") {
+                sisa = lanjut;
+            }
+        }
         let sisa = sisa.replace(" dengan ", " dan ");
         let (kiri, kanan) = sisa.split_once(" dan ")?;
-        let nama = |n: &str| n.trim().trim_end_matches(" ini").to_string();
+        let nama = |n: &str| {
+            let n = n.trim().trim_end_matches(" ini");
+            // "termial", "terminl", dan sejenisnya.
+            if n.starts_with("term") && n.len() <= 10 {
+                "terminal".to_string()
+            } else {
+                n.to_string()
+            }
+        };
         let (kiri, kanan) = (nama(kiri), nama(kanan));
         if [&kiri, &kanan]
             .iter()
@@ -1472,6 +1495,83 @@ fn jalur_cepat(tugas: &str) -> Option<Value> {
     }
 }
 
+// Split dengan nomor, atau membalik susunan terakhir, tanpa model.
+fn jalur_susunan(tugas: &str, terakhir: &Option<(String, Vec<String>)>) -> Option<Value> {
+    let kalimat = tugas
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let kata: Vec<&str> = kalimat.split(' ').collect();
+
+    // "balik", "coba balik", "tukar posisinya"
+    if kata.len() <= 4
+        && kata
+            .iter()
+            .any(|k| matches!(*k, "balik" | "dibalik" | "tukar"))
+    {
+        let (jenis, jendela) = terakhir.as_ref()?;
+        let mut jendela = jendela.clone();
+        jendela.reverse();
+        return Some(json!({ "aksi": "susun", "jenis": jenis, "jendela": jendela }));
+    }
+    if !kata
+        .iter()
+        .any(|k| matches!(*k, "split" | "spliit" | "splt"))
+    {
+        return None;
+    }
+    let angka = |k: &str| match k {
+        "1" | "pertama" => Some(1),
+        "2" | "kedua" => Some(2),
+        "3" | "ketiga" => Some(3),
+        "4" | "keempat" => Some(4),
+        "5" | "kelima" | "lima" => Some(5),
+        "6" | "keenam" => Some(6),
+        "7" | "ketujuh" => Some(7),
+        "8" | "kedelapan" => Some(8),
+        "9" | "kesembilan" => Some(9),
+        _ => None,
+    };
+    // Angka harus didahului "no", "nomor", atau "ke".
+    let nomor = kata
+        .windows(2)
+        .find_map(|w| {
+            matches!(w[0], "no" | "nomor" | "ke" | "yangke")
+                .then(|| angka(w[1]))
+                .flatten()
+        })
+        .or_else(|| {
+            kata.iter()
+                .find(|k| k.starts_with("ke"))
+                .and_then(|k| angka(k))
+        })?;
+    let (jenis, jumlah) = match nomor {
+        1 | 4 => ("2sama", 2),
+        2 | 7 => ("3kiri_tinggi", 3),
+        3 | 8 => ("4kotak", 4),
+        5 => ("2kiri_lebar", 2),
+        6 => ("3kolom", 3),
+        _ => ("3tengah_lebar", 3),
+    };
+    let disebut = kalimat
+        .split_once(" antara ")
+        .or_else(|| kalimat.split_once(": "))
+        .map(|(_, daftar)| {
+            daftar
+                .replace(" dengan ", ",")
+                .replace(" dan ", ",")
+                .split(',')
+                .map(|n| n.trim().trim_end_matches(" ini").to_string())
+                .filter(|n| !n.is_empty())
+                .collect::<Vec<_>>()
+        });
+    // Tanpa nama aplikasi: pakai jendela dari susunan terakhir.
+    let jendela = disebut.or_else(|| terakhir.as_ref().map(|(_, j)| j.clone()))?;
+    (jendela.len() == jumlah)
+        .then(|| json!({ "aksi": "susun", "jenis": jenis, "jendela": jendela }))
+}
+
 fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
     let auto = UIAutomation::new()?;
     let walker = auto.get_control_view_walker()?;
@@ -1504,7 +1604,7 @@ fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
 
         // Langkah pertama boleh lewat jalur cepat; sisanya ditentukan model.
         let cepat = if langkah == 1 {
-            jalur_cepat(tugas)
+            jalur_susunan(tugas, &sesi.susunan).or_else(|| jalur_cepat(tugas))
         } else {
             None
         };
@@ -1607,7 +1707,11 @@ fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                     let jendela_kanan = jendela_untuk(&auto, &terminal, kanan)?;
                     posisikan(&jendela_kiri, "kiri")?;
                     posisikan(&jendela_kanan, "kanan")?;
-                    jendela = None;
+                    sesi.susunan = Some(("2sama".into(), vec![kiri.into(), kanan.into()]));
+                    sesi.obrolan
+                        .push(format!("Pengguna: {tugas}\nAxon: split {kiri} dan {kanan}"));
+                    println!("Selesai.");
+                    return Ok(true);
                 }
                 Some("lihat") => {
                     let app = aksi["app"].as_str().unwrap_or("").to_lowercase();
@@ -1720,7 +1824,22 @@ fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                     for (i, j) in semua.iter().enumerate() {
                         snap(j, tata_letak, i + 1)?;
                     }
-                    jendela = None;
+                    let jenis = aksi["jenis"].as_str().unwrap_or("").to_string();
+                    let nama: Vec<String> = aksi["jendela"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_str().map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    sesi.obrolan.push(format!(
+                        "Pengguna: {tugas}\nAxon: susun {jenis}: {}",
+                        nama.join(", ")
+                    ));
+                    sesi.susunan = Some((jenis, nama));
+                    println!("Selesai.");
+                    return Ok(true);
                 }
                 Some("jendela") => {
                     let app = aksi["app"].as_str().unwrap_or("");
