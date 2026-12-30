@@ -30,8 +30,9 @@ const PETUNJUK: &str = r#"Kamu Axon, agen di Windows. Setiap giliran pilih SATU 
 {"aksi":"tulis_word","topik":"permintaan lengkap pengguna soal isi dokumen"}
 {"aksi":"tombol_word","nama":"nama tombol Word dalam bahasa Inggris, misalnya Bold, Center, Table"}
 {"aksi":"atur_word","margin_cm":{"kiri":4,"atas":4,"kanan":3,"bawah":3},"kertas":"A4","orientasi":"potret|lanskap","spasi":1.5,"font":"Times New Roman","ukuran":12,"perataan":"kiri|tengah|kanan|rata","nomor_halaman":true}
+{"aksi":"simpan_word","folder":"folder tujuan yang disebut pengguna","nama":"nama file yang disebut pengguna, atau kosong"}
 {"aksi":"gambar_word","file":"nama file gambar","lebar_cm":12,"keterangan":""}
-{"aksi":"berkas","op":"daftar|cari|info|buka|buka_folder|buka_vscode|buat_folder|hapus|ubah_nama|pindah|isi_dialog","nama":"sebagian nama file, atau jenisnya: video|gambar|musik|dokumen; boleh kosong untuk daftar dan info","folder":"nama folder apa adanya seperti disebut pengguna, atau kosong","tujuan":"folder tujuan untuk pindah","baru":"nama baru"}
+{"aksi":"berkas","op":"daftar|cari|info|buka|buka_folder|buka_vscode|buat_folder|hapus|ubah_nama|pindah|isi_dialog","nama":"sebagian nama file, atau jenisnya: video|gambar|musik|dokumen; boleh kosong untuk daftar dan info","folder":"nama folder apa adanya seperti disebut pengguna, atau kosong","tujuan":"folder tujuan untuk pindah","baru":"nama baru","dengan":"nama aplikasi yang disebut pengguna untuk membuka file atau folder, misalnya vlc, word, paint, chrome; kosong kalau tidak disebut"}
 {"aksi":"tanya","layanan":"claude|chatgpt|gemini|google","teks":"pertanyaan"}
 {"aksi":"cari","kata":"yang dicari di Google, kosong kalau hanya membuka Chrome","akun":"nama akun yang disebut pengguna, atau kosong"}
 {"aksi":"jendela","app":"terminal|notepad|kalkulator|chrome|explorer|potongan judul jendela lain","perintah":"minimize|maximize|normal|kiri|kanan|tutup|tab_baru|tutup_tab"}
@@ -59,6 +60,7 @@ Nomor layout yang disebut pengguna (dihitung dari kiri ke kanan, lalu baris beri
 Untuk menutup semua aplikasi (dengan atau tanpa pengecualian) pakai "tutup_semua" satu kali. Jangan menutupnya satu per satu.
 Untuk menulis di Word pakai "tulis_word" satu kali; jangan "buka" word dulu.
 Di "atur_word" isi HANYA kolom yang diminta pengguna. "margin 4 4 3 3" berarti kiri 4, atas 4, kanan 3, bawah 3.
+Untuk menyimpan dokumen Word pakai "simpan_word" satu kali; jangan buka foldernya dulu dan jangan pakai "tombol_word".
 Urusan file pakai "berkas". Kalau jendela pilih file (Open atau Insert) sedang terbuka, pakai op "isi_dialog".
 Untuk membuka folder pakai "berkas" dengan op "buka_folder" dan "nama" folder itu saja.
 Dilarang mengaku sudah melakukan sesuatu kalau tidak ada aksi yang dijalankan. Folder baru dibuat dengan op "buat_folder". Jangan menanyakan jalur lengkap; cukup pakai nama foldernya. Untuk memilih satu dari beberapa file, langsung jalankan aksinya, kode akan menanyakan pilihannya.
@@ -280,6 +282,11 @@ fn kata(teks: &str) -> String {
 // Cari jendela yang sedang terbuka berdasarkan potongan judulnya.
 fn cari_judul(auto: &UIAutomation, judul: &str) -> Hasil<UIElement> {
     let mut dicari = judul.trim().to_lowercase();
+    for awalan in ["aplikasi ", "aplkasi ", "apliaksi ", "app ", "microsoft "] {
+        if let Some(sisa) = dicari.strip_prefix(awalan) {
+            dicari = sisa.to_string();
+        }
+    }
     if matches!(dicari.replace(' ', "").as_str(), "vscode" | "vsc") {
         dicari = "visual studio code".into();
     }
@@ -889,9 +896,16 @@ fn tangani_simpan(
         .ok_or("Tombol dialog tidak ditemukan.")?
         .get_pattern()?;
     pola.invoke()?;
-    thread::sleep(Duration::from_millis(1000));
 
-    let tertutup = !masih_ada(auto, hwnd)?;
+    // Menyimpan bisa lama (misalnya ke OneDrive): tunggu sampai 10 detik, lanjut begitu tertutup.
+    let mut tertutup = false;
+    for _ in 0..20 {
+        thread::sleep(Duration::from_millis(500));
+        tertutup = !masih_ada(auto, hwnd)?;
+        if tertutup || nama_tombol == "cancel" {
+            break;
+        }
+    }
     if !tertutup && nama_tombol == "save" {
         let _ = terminal.set_focus();
         println!("Kalau muncul Save As, isi nama filenya, lalu tekan Enter di sini.");
@@ -1086,6 +1100,73 @@ if ($d.keterangan) {
 }
 "#;
 
+// Menyimpan dokumen aktif lewat Word sendiri, tanpa dialog. File lama tidak pernah ditimpa.
+const SKRIP_SIMPAN: &str = r#"
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$d = $env:AXON_DATA | ConvertFrom-Json
+# Periksa setiap jendela Word (termasuk Word yang berjalan terpisah), dari yang paling depan.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class JendelaWord {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr FindWindowEx(IntPtr induk, IntPtr setelah, string kelas, string judul);
+    [DllImport("oleacc.dll")]
+    static extern int AccessibleObjectFromWindow(IntPtr h, uint id, ref Guid iid,
+        [MarshalAs(UnmanagedType.IDispatch)] out object hasil);
+    public static object Ambil(IntPtr h) {
+        Guid iid = new Guid("00020400-0000-0000-C000-000000000046");
+        object o;
+        return AccessibleObjectFromWindow(h, 0xFFFFFFF0, ref iid, out o) == 0 ? o : null;
+    }
+}
+'@
+$isi = @()
+$atas = [IntPtr]::Zero
+while (($atas = [JendelaWord]::FindWindowEx([IntPtr]::Zero, $atas, 'OpusApp', [NullString]::Value)) -ne [IntPtr]::Zero) {
+    $h = $atas
+    foreach ($kelas in '_WwF', '_WwB', '_WwG') { $h = [JendelaWord]::FindWindowEx($h, [IntPtr]::Zero, $kelas, [NullString]::Value) }
+    if ($h -eq [IntPtr]::Zero) { continue }
+    $w = [JendelaWord]::Ambil($h)
+    if ($w -and $w.Document.Content.Text.Trim().Length -gt 0) { $isi += $w.Document }
+}
+# Dokumen kosong tidak pernah disimpan; yang belum pernah disimpan didahulukan.
+$doc = @($isi | Where-Object { -not $_.Path }) + @($isi) | Select-Object -First 1
+if (-not $doc) { throw 'Tidak ada dokumen Word yang berisi teks.' }
+$nama = [string]$d.nama -replace '\.docx$', ''
+if (-not $nama) { $nama = $doc.Paragraphs.Item(1).Range.Text }
+$nama = ($nama -replace '[\\/:*?"<>|\x00-\x1f]', ' ').Trim().TrimEnd('.')
+if ($nama.Length -gt 60) { $nama = $nama.Substring(0, 60).Trim() }
+if (-not $nama) { $nama = 'Dokumen Axon' }
+$jalur = Join-Path $d.folder "$nama.docx"
+$i = 2
+while (Test-Path -LiteralPath $jalur) { $jalur = Join-Path $d.folder "$nama ($i).docx"; $i++ }
+$doc.SaveAs2([string]$jalur, 16)
+Write-Output $jalur
+"#;
+
+fn simpan_word(folder: &str, nama: &str) -> Hasil<String> {
+    let tujuan = berkas::folder_tujuan(folder)?;
+    let data = json!({ "folder": tujuan.to_string_lossy(), "nama": nama });
+    let hasil = Command::new("powershell")
+        .args(["-NoProfile", "-Command", SKRIP_SIMPAN])
+        .env("AXON_DATA", data.to_string())
+        .env_remove("AXON_API_KEY")
+        .output()?;
+    let jalur = String::from_utf8_lossy(&hasil.stdout).trim().to_string();
+    if !hasil.status.success() || jalur.is_empty() {
+        let pesan = String::from_utf8_lossy(&hasil.stderr);
+        let ringkas = pesan.lines().next().unwrap_or("kesalahan tidak diketahui");
+        return Err(format!(
+            "Word gagal menyimpan (tutup dulu dialog yang terbuka di Word): {ringkas}"
+        )
+        .into());
+    }
+    berkas::tampilkan_folder(&tujuan)?;
+    Ok(jalur)
+}
+
 fn jalankan_word(skrip: &str, data: &Value) -> Hasil<()> {
     let hasil = Command::new("powershell")
         .args(["-NoProfile", "-Command", skrip])
@@ -1151,30 +1232,58 @@ fn cari_gambar(nama: &str) -> Hasil<String> {
 }
 
 // Selalu membuka dokumen baru, supaya file lama tidak pernah tertimpa.
-fn tulis_word(auto: &UIAutomation, teks: &str) -> Hasil<()> {
+fn tulis_word(auto: &UIAutomation, terminal: &UIElement, teks: &str) -> Hasil<()> {
     if teks.trim().is_empty() {
         return Err("Tidak ada teks untuk ditulis.".into());
     }
+    // Catat jendela Word yang sudah terbuka, supaya dokumen lama tidak ikut diketik.
+    let jendela_word = || {
+        auto.create_matcher()
+            .classname("OpusApp")
+            .depth(2)
+            .timeout(0)
+            .find_all()
+            .unwrap_or_default()
+    };
+    let nomor = |j: &uiautomation::UIElement| -> Option<isize> {
+        j.get_native_window_handle().ok().map(Into::into)
+    };
+    let lama: Vec<isize> = jendela_word().iter().filter_map(&nomor).collect();
+
     // /w = buka Word dengan dokumen kosong baru.
     Command::new("cmd")
         .args(["/C", "start", "", "winword.exe", "/w"])
         .status()?;
 
-    // Tunggu sampai jendela terdepan adalah dokumen baru milik Word.
+    // Tunggu jendela dokumen BARU (paling lama 45 detik), lalu bawa ke depan.
     let mut baru = None;
-    for _ in 0..40 {
+    for _ in 0..90 {
         thread::sleep(Duration::from_millis(500));
-        let depan = auto.element_from_handle(Handle::from(unsafe { GetForegroundWindow() }))?;
-        let judul = depan.get_name().unwrap_or_default();
-        if depan.get_classname().unwrap_or_default() == "OpusApp"
-            && (judul.starts_with("Document") || judul.starts_with("Dokumen"))
-        {
-            baru = Some(depan);
+        baru = jendela_word().into_iter().find(|j| {
+            let judul = j.get_name().unwrap_or_default();
+            nomor(j).is_some_and(|n| !lama.contains(&n))
+                && (judul.starts_with("Document") || judul.starts_with("Dokumen"))
+        });
+        if baru.is_some() {
             break;
         }
     }
-    let word = baru.ok_or("Dokumen baru Word tidak muncul, tidak ada yang diketik.")?;
+    let Some(word) = baru else {
+        let judul: Vec<String> = jendela_word()
+            .iter()
+            .filter_map(|j| j.get_name().ok())
+            .collect();
+        return Err(format!(
+            "Dokumen baru Word tidak muncul, tidak ada yang diketik. Jendela Word yang terlihat: {judul:?}"
+        )
+        .into());
+    };
+    let _ = word.set_focus();
     thread::sleep(Duration::from_secs(1));
+    // Atur layar dulu, lalu kembali ke Word sebelum mengetik.
+    atur_dulu(terminal, None);
+    word.set_focus()?;
+    thread::sleep(Duration::from_millis(500));
 
     let dokumen = auto
         .create_matcher()
@@ -1228,8 +1337,25 @@ fn tanya_layanan(layanan: &str, teks: &str) -> Hasil<()> {
     Ok(())
 }
 
+// Urutan global: buka aplikasi, atur layar, baru kerjakan. Gagal mengatur tidak membatalkan tugas.
+fn atur_dulu(terminal: &UIElement, sasaran: Option<&str>) {
+    let hasil = terminal
+        .get_native_window_handle()
+        .map_err(Into::into)
+        .and_then(|h| rapikan_layar(h.into(), true, sasaran, true));
+    if let Err(e) = hasil {
+        println!("Layar tidak diatur: {e}");
+    }
+}
+
 // Aturan global: aplikasi yang dikerjakan di kiri (besar), terminal di kanan (kecil).
-fn rapikan_layar(hwnd_terminal: isize, membuka: bool, sasaran: Option<&str>) -> Hasil<()> {
+// `paksa` = tetap pilih lewat menu Snap (animasinya terlihat) walaupun sudah di posisinya.
+fn rapikan_layar(
+    hwnd_terminal: isize,
+    membuka: bool,
+    sasaran: Option<&str>,
+    paksa: bool,
+) -> Hasil<()> {
     thread::sleep(Duration::from_millis(600));
     let mut hwnd_app = unsafe { GetForegroundWindow() };
     // Kalau ada yang dibuka, tunggu sampai jendelanya benar-benar muncul.
@@ -1269,8 +1395,8 @@ fn rapikan_layar(hwnd_terminal: isize, membuka: bool, sasaran: Option<&str>) -> 
         } else {
             k.get_left() > layar * 3 / 5 && lebar < layar * 2 / 5
         };
-        // Yang sudah di tempatnya tidak diatur ulang, supaya cepat.
-        if !pas {
+        // Di akhir tugas, yang sudah di tempatnya tidak diatur ulang.
+        if paksa || !pas {
             snap(jendela, nomor, kotak)?;
         }
     }
@@ -1343,7 +1469,7 @@ fn jalur_cepat(tugas: &str) -> Option<Value> {
     let mut kata: Vec<&str> = kecil.split_whitespace().collect();
     while matches!(
         kata.first(),
-        Some(&("oke" | "ok" | "tolong" | "coba" | "coab" | "axon" | "kamu"))
+        Some(&("oke" | "ok" | "tolong" | "coba" | "coab" | "cob" | "cba" | "axon" | "kamu"))
     ) {
         kata.remove(0);
     }
@@ -1680,11 +1806,15 @@ fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                     }
                     if !matches!(app, "notepad" | "kalkulator" | "explorer" | "chrome") {
                         buka_terpasang(&auto, app)?;
+                        atur_dulu(&terminal, None);
                         sudah_dibuka.push(app.to_string());
                         jendela = None; // isi aplikasi lain belum dibaca
                         return Ok(false);
                     }
                     let dibuka = buka(&auto, app)?;
+                    dibuka.set_focus()?;
+                    atur_dulu(&terminal, None);
+                    dibuka.set_focus()?;
                     sudah_dibuka.push(app.to_string());
                     // Isi Chrome dan Explorer bisa pribadi, jadi belum dibaca.
                     jendela = matches!(app, "notepad" | "kalkulator").then_some(dibuka);
@@ -1695,6 +1825,7 @@ fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                         aksi["akun"].as_str().unwrap_or(""),
                         &mut sesi.profil,
                     )?;
+                    atur_dulu(&terminal, None);
                     jendela = None;
                 }
                 Some("split") => {
@@ -1740,6 +1871,16 @@ fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                     tombol_word(&auto, aksi["nama"].as_str().unwrap_or(""))?;
                     return Ok(true);
                 }
+                Some("simpan_word") => {
+                    let jalur = simpan_word(
+                        aksi["folder"].as_str().unwrap_or(""),
+                        aksi["nama"].as_str().unwrap_or(""),
+                    )?;
+                    println!("Disimpan: {jalur}");
+                    sesi.obrolan
+                        .push(format!("Pengguna: {tugas}\nAxon: disimpan di {jalur}"));
+                    return Ok(true);
+                }
                 Some("atur_word") => {
                     jalankan_word(SKRIP_ATUR, &aksi)?;
                     println!("Pengaturan dokumen diterapkan (Ctrl+Z di Word untuk membatalkan).");
@@ -1775,6 +1916,12 @@ fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                     if aksi["op"] == "buka_vscode" {
                         sesi.sasaran = hasil.rsplit('\\').next().map(String::from);
                     }
+                    if matches!(
+                        aksi["op"].as_str(),
+                        Some("buka" | "buka_folder" | "buka_vscode")
+                    ) {
+                        atur_dulu(&terminal, sesi.sasaran.as_deref());
+                    }
                     let catatan =
                         format!("Pengguna: {tugas}\nAxon menjalankan: {aksi}\nHasil: {hasil}");
                     sesi.obrolan.push(catatan);
@@ -1793,7 +1940,7 @@ fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                     kursor::pikir();
                     let topik = aksi["topik"].as_str().unwrap_or(tugas);
                     let isi = tanya_model(PETUNJUK_DOKUMEN, topik)?;
-                    tulis_word(&auto, isi["teks"].as_str().unwrap_or(""))?;
+                    tulis_word(&auto, &terminal, isi["teks"].as_str().unwrap_or(""))?;
                     println!("Sudah ditulis di dokumen Word baru.");
                     sesi.obrolan
                         .push(format!("Pengguna: {tugas}\nAxon: sudah ditulis di Word"));
@@ -1960,7 +2107,7 @@ fn main() -> Hasil<()> {
                 kursor::sembunyikan();
                 if hasil.is_ok() && !sesi.atur_sendiri {
                     if let Err(e) =
-                        rapikan_layar(hwnd_terminal, sesi.membuka, sesi.sasaran.as_deref())
+                        rapikan_layar(hwnd_terminal, sesi.membuka, sesi.sasaran.as_deref(), false)
                     {
                         println!("Layar tidak diatur: {e}");
                     }

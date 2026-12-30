@@ -108,6 +108,15 @@ fn anak(induk: &Path, nama: &str) -> Hasil<PathBuf> {
         })
 }
 
+// Memecah "a > b\\c/d" menjadi ["a", "b", "c", "d"].
+fn pecah(jalur: &str) -> Vec<&str> {
+    jalur
+        .split(['>', '\\', '/'])
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .collect()
+}
+
 // `baca` = hanya melihat, jadi drive D: juga boleh. Mengubah file tetap di folder pribadi.
 fn akar(folder: &str, baca: bool) -> Hasil<Vec<PathBuf>> {
     let rumah = PathBuf::from(env::var("USERPROFILE")?);
@@ -124,6 +133,22 @@ fn akar(folder: &str, baca: bool) -> Hasil<Vec<PathBuf>> {
     if baca && folder.to_lowercase().starts_with("d:\\") && penuh.is_dir() && !folder.contains("..")
     {
         return Ok(vec![penuh.to_path_buf()]);
+    }
+    // "Kuliah > Agama": cari bagian pertama, lalu turun satu per satu (hanya untuk melihat).
+    let bagian = pecah(folder);
+    if baca && bagian.len() > 1 {
+        let mut hasil = Vec::new();
+        let mut gagal = None;
+        for awal in akar(bagian[0], true)? {
+            match bagian[1..].iter().try_fold(awal, |p, b| anak(&p, b)) {
+                Ok(p) => hasil.push(p),
+                Err(e) => gagal = Some(e),
+            }
+        }
+        return match gagal {
+            Some(e) if hasil.is_empty() => Err(e),
+            _ => Ok(hasil),
+        };
     }
     let dicari = baku(folder);
     // Drive D: hanya untuk melihat dan membuat folder baru, bukan menghapus atau memindahkan.
@@ -318,7 +343,7 @@ fn vscode() -> Hasil<PathBuf> {
         .ok_or_else(|| "Code.exe (VS Code) tidak ditemukan.".into())
 }
 
-fn buka_folder(nama: &str, di_vscode: bool) -> Hasil<String> {
+fn buka_folder(nama: &str, dengan: &str) -> Hasil<String> {
     // "a > b > c": cari a dulu, lalu turun satu per satu.
     let mut bagian = nama
         .split(['>', '\\', '/'])
@@ -389,17 +414,130 @@ fn buka_folder(nama: &str, di_vscode: bool) -> Hasil<String> {
     for lanjut in bagian {
         p = anak(&p, lanjut)?;
     }
-    if di_vscode {
-        Command::new(vscode()?)
-            .arg("-n")
+    if dengan.is_empty() {
+        di_explorer(&p)?;
+    } else {
+        let program =
+            aplikasi(dengan)?.ok_or_else(|| format!("Aplikasi '{dengan}' tidak ditemukan."))?;
+        Command::new(program)
+            .args((baku(dengan) == "vscode").then_some("-n"))
             .arg(&p)
             .env_remove("AXON_API_KEY")
             .spawn()?;
-    } else {
-        di_explorer(&p)?;
     }
     println!("Membuka {}", p.display());
     Ok(format!("folder dibuka: {}", p.display()))
+}
+
+// Semua pintasan (.lnk) di Start Menu, yaitu daftar aplikasi yang terpasang.
+fn pintasan(folder: &Path, hasil: &mut Vec<PathBuf>) {
+    for isi in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let p = isi.path();
+        if p.is_dir() {
+            pintasan(&p, hasil);
+        } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+            hasil.push(p);
+        }
+    }
+}
+
+// Mencari program dari nama yang disebut pengguna. Terminal dan penjalan skrip ditolak.
+fn aplikasi(nama: &str) -> Hasil<Option<PathBuf>> {
+    let dicari = match baku(nama).as_str() {
+        "vscode" => return Ok(Some(vscode()?)),
+        "paint" => return Ok(Some("mspaint.exe".into())),
+        "notepad" => return Ok(Some("notepad.exe".into())),
+        n => n.to_string(),
+    };
+    let mut semua = Vec::new();
+    for v in ["ProgramData", "APPDATA"] {
+        if let Ok(d) = env::var(v) {
+            pintasan(
+                &PathBuf::from(d).join(r"Microsoft\Windows\Start Menu\Programs"),
+                &mut semua,
+            );
+        }
+    }
+    let judul = |p: &PathBuf| baku(&p.file_stem().unwrap_or_default().to_string_lossy());
+    // Nama persis didahulukan; kalau tidak ada, nama terpendek yang mengandungnya.
+    let Some(lnk) = semua
+        .iter()
+        .filter(|p| judul(p).contains(&dicari) && !judul(p).contains("uninstall"))
+        .min_by_key(|p| (judul(p) != dicari, judul(p).len()))
+    else {
+        return Ok(None);
+    };
+    let hasil = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "(New-Object -ComObject WScript.Shell).CreateShortcut($env:AXON_JALUR).TargetPath",
+        ])
+        .env("AXON_JALUR", lnk)
+        .env_remove("AXON_API_KEY")
+        .output()?;
+    let target = PathBuf::from(String::from_utf8_lossy(&hasil.stdout).trim());
+    if !target
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    {
+        return Ok(None);
+    }
+    let program = target
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
+    const DILARANG: [&str; 12] = [
+        "cmd",
+        "powershell",
+        "pwsh",
+        "wscript",
+        "cscript",
+        "mshta",
+        "regedit",
+        "rundll32",
+        "wsl",
+        "bash",
+        "python",
+        "msiexec",
+    ];
+    if DILARANG.contains(&program.as_str()) {
+        return Err(format!("Membuka file dengan '{nama}' tidak diizinkan.").into());
+    }
+    Ok(Some(target))
+}
+
+// `dengan` kosong = aplikasi bawaan Windows; selain itu aplikasi yang disebut pengguna.
+fn buka_dengan(daftar: &[PathBuf], dengan: &str) -> Hasil<String> {
+    let pertama = daftar.first().ok_or("File tidak ditemukan.")?;
+    let nama = pertama.file_name().unwrap_or_default().to_string_lossy();
+    if dengan.is_empty() {
+        Command::new("explorer.exe").arg(pertama).spawn()?;
+        println!("Membuka {nama}");
+        return Ok(format!("dibuka dengan aplikasi bawaan: {nama}"));
+    }
+    match aplikasi(dengan)? {
+        Some(program) => {
+            Command::new(program)
+                .args(daftar.iter().take(30))
+                .env_remove("AXON_API_KEY")
+                .spawn()?;
+            println!("Membuka {nama} dengan {dengan}");
+            Ok(format!("{nama} dibuka dengan {dengan}"))
+        }
+        // Aplikasi dari Microsoft Store tidak punya .exe di Start Menu: pengguna memilih sendiri.
+        None => {
+            Command::new("rundll32.exe")
+                .arg("shell32.dll,OpenAs_RunDLL")
+                .arg(pertama)
+                .spawn()?;
+            println!("'{dengan}' tidak ketemu. Pilih aplikasinya di jendela Open With.");
+            Ok(format!(
+                "'{dengan}' tidak ditemukan; jendela Open With ditampilkan agar pengguna memilih sendiri. File belum tentu terbuka."
+            ))
+        }
+    }
 }
 
 #[link(name = "user32")]
@@ -516,10 +654,56 @@ fn isi_dialog(jalur: &Path) -> Hasil<()> {
     Ok(())
 }
 
+/// Alamat folder dari nama yang disebut pengguna, misalnya "testing" atau "kuliah > agama".
+pub fn folder_tujuan(nama: &str) -> Hasil<PathBuf> {
+    if nama.trim().is_empty() {
+        return Err("Sebutkan folder tujuannya.".into());
+    }
+    akar(nama.trim(), true)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "Folder tujuan tidak ada.".into())
+}
+
+/// Menampilkan folder di File Explorer.
+pub fn tampilkan_folder(folder: &Path) -> Hasil<()> {
+    di_explorer(folder)
+}
+
 /// Mengembalikan ringkasan hasil supaya model tahu apa yang terjadi.
 pub fn jalankan(aksi: &Value) -> Hasil<String> {
     let ambil = |k: &str| aksi[k].as_str().unwrap_or("").trim().to_string();
-    let (nama, folder) = (ambil("nama"), ambil("folder"));
+    let (mut nama, mut folder) = (ambil("nama"), ambil("folder"));
+    let op = ambil("op");
+
+    // Model kadang menaruh jalur di "nama" ("Agama\\video.mp4"): pindahkan induknya ke "folder".
+    if matches!(op.as_str(), "daftar" | "cari" | "buka") && !Path::new(&nama).is_absolute() {
+        let mut bagian = pecah(&nama);
+        if bagian.len() > 1 {
+            let akhir = bagian.pop().unwrap_or_default().to_string();
+            if !folder.is_empty() {
+                bagian.insert(0, &folder);
+            }
+            folder = bagian.join(" > ");
+            nama = akhir;
+        }
+    }
+    // folder "Kuliah" + nama "Agama" pada "daftar" berarti isi folder Kuliah > Agama.
+    if op == "daftar"
+        && !nama.is_empty()
+        && ekstensi(&nama.to_lowercase()).is_empty()
+        && cari(&nama, &folder, true)?.is_empty()
+    {
+        let gabung = if folder.is_empty() {
+            nama.clone()
+        } else {
+            format!("{folder} > {nama}")
+        };
+        if akar(&gabung, true).is_ok() {
+            folder = gabung;
+            nama.clear();
+        }
+    }
 
     // Kalau menanyakan isi sebuah folder, foldernya juga ditampilkan di Explorer.
     if !folder.is_empty() && matches!(ambil("op").as_str(), "daftar" | "cari" | "info") {
@@ -566,7 +750,7 @@ pub fn jalankan(aksi: &Value) -> Hasil<String> {
             }
             // Tidak ada file yang cocok: mungkin yang dimaksud folder.
             if daftar.is_empty() && !nama.is_empty() {
-                return buka_folder(&nama, false);
+                return buka_folder(&nama, "");
             }
             println!("{} file ditemukan.", daftar.len());
             tampilkan(&daftar);
@@ -613,11 +797,19 @@ pub fn jalankan(aksi: &Value) -> Hasil<String> {
             println!("Lima terbesar:");
             tampilkan(&besar);
         }
-        "buka_folder" => return buka_folder(&nama, false),
-        "buka_vscode" => return buka_folder(&nama, true),
+        "buka_folder" => return buka_folder(&nama, &ambil("dengan")),
+        "buka_vscode" => return buka_folder(&nama, "vscode"),
         "buka" => {
-            let p = satu(&nama, &folder, true)?;
-            Command::new("explorer.exe").arg(&p).spawn()?;
+            let dengan = ambil("dengan");
+            let jenis = nama.to_lowercase();
+            // "video", "musik", "foto": ambil langsung, yang terbaru dulu.
+            if matches!(
+                jenis.as_str(),
+                "video" | "musik" | "audio" | "gambar" | "foto"
+            ) {
+                return buka_dengan(&cari(&jenis, &folder, true)?, &dengan);
+            }
+            return buka_dengan(&[satu(&nama, &folder, true)?], &dengan);
         }
         "isi_dialog" => isi_dialog(&satu(&nama, &folder, false)?)?,
         "hapus" => {
