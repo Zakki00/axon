@@ -1,8 +1,21 @@
 //! Permintaan ke API model.
 
 use crate::Hasil;
+use reqwest::blocking::Client;
 use serde_json::{json, Value};
-use std::{env, thread, time::Duration};
+use std::{env, sync::OnceLock, thread, time::Duration};
+
+// Satu klien untuk seluruh program, supaya koneksi ke 9Router dipakai ulang.
+fn klien() -> Hasil<&'static Client> {
+    static KLIEN: OnceLock<Client> = OnceLock::new();
+    if let Some(klien) = KLIEN.get() {
+        return Ok(klien);
+    }
+    let baru = Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()?;
+    Ok(KLIEN.get_or_init(|| baru))
+}
 
 pub(crate) fn tanya_model(petunjuk: &str, isi_pesan: &str, gambar: Option<&str>) -> Hasil<Value> {
     // Tanpa gambar, pesan tetap teks biasa supaya model teks masih bisa dipakai.
@@ -20,9 +33,7 @@ pub(crate) fn tanya_model(petunjuk: &str, isi_pesan: &str, gambar: Option<&str>)
     let mut percobaan = 0;
     let isi = loop {
         percobaan += 1;
-        let balasan = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(120))
-            .build()?
+        let balasan = klien()?
             .post(format!("{alamat}/chat/completions"))
             .bearer_auth(&key)
             .json(&json!({

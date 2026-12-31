@@ -10,6 +10,7 @@ mod layar;
 mod mata;
 mod model;
 mod notepad;
+mod petunjuk;
 mod rencana;
 mod sistem;
 mod soal;
