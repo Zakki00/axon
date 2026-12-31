@@ -76,27 +76,42 @@ pub(crate) fn tangani_simpan(
 ) -> Hasil<bool> {
     let hwnd: isize = jendela.get_native_window_handle()?.into();
 
-    // Tunggu sampai jendelanya hilang atau dialog simpannya muncul (paling lama sekitar 5 detik).
-    let mut tombol = Vec::new();
-    for _ in 0..10 {
-        thread::sleep(Duration::from_millis(500));
-        if !masih_ada(auto, hwnd)? {
-            return Ok(true);
+    let Some(mut tombol) = tunggu_dialog(auto, jendela, hwnd)? else {
+        return Ok(true);
+    };
+    // Dialog lain (misalnya Page Setup) bisa menghalangi. Kalau pengguna sudah bilang tanpa
+    // menyimpan, batalkan dialog itu lalu tutup sekali lagi.
+    if !ada_dont_save(&tombol) && aturan["lainnya"] == "t" {
+        if let Some(batal) = tombol.iter().find(|t| label(t) == "cancel") {
+            batal.get_pattern::<UIInvokePattern>()?.invoke()?;
+            thread::sleep(Duration::from_millis(500));
+            jendela.get_pattern::<UIWindowPattern>()?.close()?;
+            let Some(baru) = tunggu_dialog(auto, jendela, hwnd)? else {
+                return Ok(true);
+            };
+            tombol = baru;
         }
-        tombol = auto
-            .create_matcher()
-            .from(jendela.clone())
-            .control_type(ControlType::Button)
-            .depth(20)
-            .timeout(200)
-            .find_all()
-            .unwrap_or_default();
-        if tombol.iter().any(|t| label(t) == "don't save") {
-            break;
+    }
+    // Selama popup terbuka, jendela tidak bisa ditata. Kalau Axon harus bertanya:
+    // batalkan popup, sandingkan aplikasi dan terminal, lalu minta tutup lagi.
+    if ada_dont_save(&tombol) && dari_aturan(aturan, judul).is_none() {
+        if let Some(batal) = tombol.iter().find(|t| label(t) == "cancel") {
+            batal.get_pattern::<UIInvokePattern>()?.invoke()?;
+            thread::sleep(Duration::from_millis(500));
+            sandingkan(terminal, jendela);
+            jendela.get_pattern::<UIWindowPattern>()?.close()?;
+            let Some(baru) = tunggu_dialog(auto, jendela, hwnd)? else {
+                return Ok(true);
+            };
+            tombol = baru;
         }
     }
     let cari_tombol = |nama: &str| tombol.iter().find(|t| label(t) == nama);
     if cari_tombol("don't save").is_none() {
+        let terlihat: Vec<String> = tombol.iter().map(label).take(40).collect();
+        catat(&format!(
+            "DIALOG tidak dikenali, tombol terlihat: {terlihat:?}"
+        ));
         println!("'{judul}' masih terbuka dan dialognya tidak kukenali.");
         return Ok(false);
     }
@@ -160,7 +175,8 @@ pub(crate) fn tangani_simpan(
         "{judul}: {}",
         arti(if pilihan.is_empty() { "b" } else { &pilihan })
     );
-    jendela.set_focus()?;
+    // Menekan tombol lewat Invoke tidak butuh fokus, jadi gagal fokus diabaikan.
+    let _ = jendela.set_focus();
     let pola: UIInvokePattern = cari_tombol(nama_tombol)
         .ok_or("Tombol dialog tidak ditemukan.")?
         .get_pattern()?;
@@ -184,6 +200,83 @@ pub(crate) fn tangani_simpan(
     Ok(tertutup)
 }
 
+fn ada_dont_save(tombol: &[UIElement]) -> bool {
+    tombol.iter().any(|t| label(t) == "don't save")
+}
+
+// Tunggu sampai jendelanya hilang (None) atau dialog simpannya muncul, paling lama sekitar 5 detik.
+fn tunggu_dialog(
+    auto: &UIAutomation,
+    jendela: &UIElement,
+    hwnd: isize,
+) -> Hasil<Option<Vec<UIElement>>> {
+    let mut tombol = Vec::new();
+    for _ in 0..10 {
+        thread::sleep(Duration::from_millis(500));
+        if !masih_ada(auto, hwnd)? {
+            return Ok(None);
+        }
+        tombol = tombol_dialog(auto, jendela);
+        if ada_dont_save(&tombol) {
+            break;
+        }
+    }
+    Ok(Some(tombol))
+}
+
+fn tombol_di(auto: &UIAutomation, induk: &UIElement) -> Vec<UIElement> {
+    auto.create_matcher()
+        .from(induk.clone())
+        .control_type(ControlType::Button)
+        .depth(20)
+        .timeout(200)
+        .find_all()
+        .unwrap_or_default()
+}
+
+// Popup simpan bisa berupa jendela tersendiri, bukan bagian dari jendela aplikasinya.
+// Karena itu jendela lain milik program yang sama ikut diperiksa. Hanya tombol yang letaknya
+// di atas jendela ini yang dipakai, supaya popup dokumen lain tidak ikut ditekan.
+fn tombol_dialog(auto: &UIAutomation, jendela: &UIElement) -> Vec<UIElement> {
+    let mut tombol = tombol_di(auto, jendela);
+    if ada_dont_save(&tombol) {
+        return tombol;
+    }
+    let (Ok(pid), Ok(kotak), Ok(walker), Ok(akar)) = (
+        jendela.get_process_id(),
+        jendela.get_bounding_rectangle(),
+        auto.get_control_view_walker(),
+        auto.get_root_element(),
+    ) else {
+        return tombol;
+    };
+    let di_atas_jendela = |t: &UIElement| {
+        t.get_bounding_rectangle().is_ok_and(|k| {
+            let x = (k.get_left() + k.get_right()) / 2;
+            let y = (k.get_top() + k.get_bottom()) / 2;
+            x > kotak.get_left()
+                && x < kotak.get_right()
+                && y > kotak.get_top()
+                && y < kotak.get_bottom()
+        })
+    };
+    let mut lain = walker.get_first_child(&akar);
+    while let Ok(j) = lain {
+        if j.get_process_id().is_ok_and(|p| p == pid) {
+            tombol.extend(tombol_di(auto, &j).into_iter().filter(&di_atas_jendela));
+        }
+        lain = walker.get_next_sibling(&j);
+    }
+    tombol
+}
+
+// Aplikasi yang butuh perhatian di kiri, terminal di kanan. Gagal menata tidak membatalkan tugas.
+fn sandingkan(terminal: &UIElement, jendela: &UIElement) {
+    if let Err(e) = posisikan(jendela, "kiri").and_then(|_| posisikan(terminal, "kanan")) {
+        println!("Layar tidak diatur: {e}");
+    }
+}
+
 pub(crate) fn label(tombol: &UIElement) -> String {
     tombol
         .get_name()
@@ -192,12 +285,52 @@ pub(crate) fn label(tombol: &UIElement) -> String {
         .replace('\u{2019}', "'")
 }
 
+// Kalau pengguna sejak awal bilang "tanpa menyimpan", dialog simpan dijawab tanpa bertanya lagi.
+// Kalimat yang memuat pengecualian tetap ditanyakan. Ditentukan dari ketikan pengguna, bukan model.
+pub(crate) fn aturan_dari_tugas(tugas: &str) -> Value {
+    let kecil = tugas.to_lowercase();
+    let kata: Vec<&str> = kecil
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|k| !k.is_empty())
+        .collect();
+    let buang = kata.windows(2).any(|k| {
+        matches!(k[0], "tanpa" | "usah" | "perlu")
+            && matches!(
+                k[1],
+                "menyimpan" | "simpan" | "disimpan" | "nyimpan" | "save"
+            )
+    });
+    let bersyarat = kata
+        .iter()
+        .any(|k| matches!(*k, "kecuali" | "tapi" | "tetapi" | "jangan"));
+    if buang && !bersyarat {
+        serde_json::json!({ "lainnya": "t" })
+    } else {
+        Value::Null
+    }
+}
+
+// Apakah jendela ini milik aplikasi yang disebut: dari nama program atau ujung judulnya.
+fn milik_aplikasi(jendela: &UIElement, judul: &str, app: &str) -> bool {
+    let app = app.to_lowercase();
+    let exe = match app.as_str() {
+        "word" => "winword",
+        "powerpoint" => "powerpnt",
+        "kalkulator" => "calculatorapp",
+        lain => lain,
+    };
+    let ujung = judul.rsplit(" - ").next().unwrap_or(judul);
+    kata(ujung).contains(&kata(&app)) || nama_exe(jendela).to_lowercase() == format!("{exe}.exe")
+}
+
 // Menutup semua jendela sekaligus, kecuali yang disebut dan terminal ini.
 // Judul jendela hanya tampil di terminal, tidak dikirim ke model.
 pub(crate) fn tutup_semua(
     auto: &UIAutomation,
     terminal: &UIElement,
     kecuali: &[String],
+    hanya: &[String], // kosong berarti semua aplikasi
+    mut aturan: Value,
 ) -> Hasil<()> {
     let kecuali: Vec<String> = kecuali
         .iter()
@@ -221,7 +354,8 @@ pub(crate) fn tutup_semua(
             && j.get_pattern::<UIWindowPattern>().is_ok()
         {
             let nama = kata(&judul);
-            if hwnd == milik_terminal || kecuali.iter().any(|k| nama.contains(k)) {
+            let di_luar = !hanya.is_empty() && !hanya.iter().any(|a| milik_aplikasi(&j, &judul, a));
+            if di_luar || hwnd == milik_terminal || kecuali.iter().any(|k| nama.contains(k)) {
                 dibiarkan.push(judul);
             } else {
                 target.push((judul, j.clone()));
@@ -242,7 +376,7 @@ pub(crate) fn tutup_semua(
     for (judul, _) in &target {
         println!("- {judul}");
     }
-    let mut aturan = Value::Null; // jawaban bebas berlaku untuk jendela berikutnya
+    // Jawaban bebas berlaku untuk jendela berikutnya.
     let mut tersisa = Vec::new();
     for (judul, j) in target {
         match j.get_pattern::<UIWindowPattern>().and_then(|p| p.close()) {

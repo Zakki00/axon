@@ -8,7 +8,7 @@ pub(crate) const PETUNJUK: &str = r#"Kamu Axon, agen di Windows. Setiap giliran 
 {"aksi":"pindah_tab","nama":"nama tab Notepad yang disebut pengguna"}
 {"aksi":"tutup_banyak","setelah":"nama tab; kosong berarti semua tab"}
 {"aksi":"susun","jenis":"2kiri_lebar|3kolom|3tengah_lebar|3kiri_tinggi|4kotak","jendela":["urut dari kiri ke kanan, atas ke bawah"]}
-{"aksi":"tutup_semua","kecuali":["nama aplikasi yang tetap terbuka"]}
+{"aksi":"tutup_semua","hanya":["aplikasi yang ditutup, kosong berarti semua"],"kecuali":["nama aplikasi yang tetap terbuka"]}
 {"aksi":"tulis_word","topik":"permintaan lengkap pengguna soal isi dokumen"}
 {"aksi":"tombol_word","nama":"nama tombol Word dalam bahasa Inggris, misalnya Bold, Center, Table"}
 {"aksi":"atur_word","margin_cm":{"kiri":4,"atas":4,"kanan":3,"bawah":3},"kertas":"A4","orientasi":"potret|lanskap","spasi":1.5,"font":"Times New Roman","ukuran":12,"perataan":"kiri|tengah|kanan|rata","nomor_halaman":true}
@@ -41,6 +41,7 @@ Nomor layout yang disebut pengguna (dihitung dari kiri ke kanan, lalu baris beri
 1=2sama, 2=3kiri_tinggi, 3=4kotak, 4=2sama, 5=2kiri_lebar, 6=3kolom, 7=3kiri_tinggi, 8=4kotak, 9=3tengah_lebar.
 "2sama" dikerjakan dengan "split"; bentuk lain dengan "susun". Kalau nama aplikasinya belum disebut, tanyakan lewat "selesai".
 Untuk menutup semua aplikasi (dengan atau tanpa pengecualian) pakai "tutup_semua" satu kali. Jangan menutupnya satu per satu.
+Untuk menutup semua jendela satu aplikasi (misalnya semua dokumen Word), pakai "tutup_semua" dengan "hanya".
 Untuk menulis di Word pakai "tulis_word" satu kali; jangan "buka" word dulu.
 Di "atur_word" isi HANYA kolom yang diminta pengguna. "margin 4 4 3 3" berarti kiri 4, atas 4, kanan 3, bawah 3.
 Untuk menyimpan dokumen Word pakai "simpan_word" satu kali; jangan buka foldernya dulu dan jangan pakai "tombol_word".

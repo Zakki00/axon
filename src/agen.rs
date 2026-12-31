@@ -257,15 +257,23 @@ pub(crate) fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                     jendela = Some(target);
                 }
                 Some("tutup_semua") => {
-                    let kecuali: Vec<String> = aksi["kecuali"]
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|x| x.as_str().map(String::from))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    tutup_semua(&auto, &terminal, &kecuali)?;
+                    let daftar = |kunci: &str| -> Vec<String> {
+                        aksi[kunci]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|x| x.as_str().map(String::from))
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    let (kecuali, mut hanya) = (daftar("kecuali"), daftar("hanya"));
+                    // Pengaman: "tutup semua word" tidak boleh menutup aplikasi lain.
+                    if hanya.is_empty() && kecuali.is_empty() {
+                        hanya = aplikasi_disebut(tugas);
+                    }
+                    let aturan = aturan_dari_tugas(tugas);
+                    tutup_semua(&auto, &terminal, &kecuali, &hanya, aturan)?;
                     return Ok(true);
                 }
                 Some("berkas") => {
@@ -364,6 +372,7 @@ pub(crate) fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                         &terminal,
                         app,
                         aksi["perintah"].as_str().unwrap_or(""),
+                        aturan_dari_tugas(tugas),
                     )?;
                 }
                 Some("klik" | "klik_urut") => {
@@ -634,4 +643,23 @@ fn nomor_dari_nama(label: &[String], nama: &str) -> usize {
         (Some((i, _)), None) => i + 1,
         _ => 0,
     }
+}
+
+// Nama aplikasi yang disebut di perintah.
+fn aplikasi_disebut(tugas: &str) -> Vec<String> {
+    let kecil = tugas.to_lowercase();
+    let kata: Vec<&str> = kecil.split(|c: char| !c.is_alphanumeric()).collect();
+    [
+        "word",
+        "excel",
+        "powerpoint",
+        "notepad",
+        "chrome",
+        "explorer",
+        "kalkulator",
+    ]
+    .into_iter()
+    .filter(|a| kata.contains(a))
+    .map(String::from)
+    .collect()
 }

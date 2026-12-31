@@ -245,6 +245,7 @@ pub(crate) fn atur_jendela(
     terminal: &UIElement,
     app: &str,
     perintah: &str,
+    mut aturan: Value,
 ) -> Hasil<()> {
     // Menutup terminal akan ikut mematikan Axon.
     if app.eq_ignore_ascii_case("terminal")
@@ -291,7 +292,7 @@ pub(crate) fn atur_jendela(
         "normal" => pola.set_window_visual_state(WindowVisualState::Normal)?,
         "tutup" => {
             pola.close()?;
-            if !tangani_simpan(auto, terminal, &jendela, app, &mut Value::Null)? {
+            if !tangani_simpan(auto, terminal, &jendela, app, &mut aturan)? {
                 return Err(format!("{app} masih terbuka, belum tertutup.").into());
             }
         }
