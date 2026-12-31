@@ -94,6 +94,7 @@ Kalau tugas sudah beres atau tidak bisa dikerjakan, pakai "selesai"."#;
 // Yang diingat selama program berjalan.
 #[derive(Default)]
 pub(crate) struct Sesi {
+    pub(crate) terminal: isize, // jendela tempat perintah diketik
     pub(crate) obrolan: Vec<String>,
     pub(crate) sasaran: Option<String>, // judul jendela yang harus ditaruh di kiri
     pub(crate) susunan: Option<(String, Vec<String>)>, // split terakhir: bentuk dan jendelanya
@@ -119,9 +120,8 @@ pub(crate) fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
     sesi.laporan.clear();
     let auto = UIAutomation::new()?;
     let walker = auto.get_control_view_walker()?;
-    // Saat Enter baru ditekan, jendela terdepan adalah terminal ini.
-    let hwnd = unsafe { GetForegroundWindow() };
-    let terminal = auto.element_from_handle(Handle::from(hwnd))?;
+    // Dicatat saat perintah diketik. Di tengah rencana, yang terdepan sudah aplikasi lain.
+    let terminal = auto.element_from_handle(Handle::from(sesi.terminal))?;
     let mut jendela: Option<UIElement> = None;
     let mut sudah_dibuka: Vec<String> = Vec::new();
     let mut riwayat: Vec<String> = Vec::new();

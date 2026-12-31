@@ -40,6 +40,7 @@ fn main() -> Hasil<()> {
                 catat(&format!("TUGAS: {tugas}"));
                 // "jawab soal <nama chat>" dikerjakan langsung tanpa bertanya ke model.
                 let hwnd_terminal = unsafe { GetForegroundWindow() };
+                sesi.terminal = hwnd_terminal;
                 sesi.atur_sendiri = false;
                 sesi.membuka = false;
                 sesi.sasaran = None;
