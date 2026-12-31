@@ -1,4 +1,4 @@
-// Alur: gambar soal dari WhatsApp -> ChatGPT -> jawaban dikirim balik.
+// Alur: gambar soal dari WhatsApp -> AI pilihan -> jawaban ke WhatsApp atau disimpan ke folder.
 use std::sync::atomic::{AtomicIsize, Ordering::SeqCst};
 use std::{error::Error, io, io::Write, thread, time::Duration};
 use uiautomation::patterns::UIInvokePattern;
@@ -128,7 +128,7 @@ fn di_depan(auto: &UIAutomation, judul: &str) -> bool {
     let hwnd = unsafe { GetForegroundWindow() };
     auto.element_from_handle(Handle::from(hwnd))
         .and_then(|j| j.get_name())
-        .map(|nama| nama.contains(judul))
+        .map(|nama| nama.to_lowercase().contains(&judul.to_lowercase()))
         .unwrap_or(false)
 }
 
@@ -213,6 +213,20 @@ fn kolom(auto: &UIAutomation, induk: &UIElement, awalan: &str) -> Hasil<UIElemen
         .ok_or_else(|| format!("Kolom '{awalan}' tidak ditemukan.").into())
 }
 
+// Nama kolom pesan tiap layanan berbeda, jadi dipilih kolom isian yang paling bawah.
+// Bilah alamat browser ada di atas, sehingga tidak terpilih.
+fn kolom_ai(auto: &UIAutomation, ai: &UIElement) -> Hasil<UIElement> {
+    cari(auto, ai, ControlType::Edit)
+        .into_iter()
+        .filter(|e| !e.is_offscreen().unwrap_or(true) && !e.is_password().unwrap_or(true))
+        .max_by_key(|e| {
+            e.get_bounding_rectangle()
+                .map(|k| k.get_bottom())
+                .unwrap_or(0)
+        })
+        .ok_or_else(|| "Kolom pesan AI tidak ditemukan.".into())
+}
+
 // Tahap 1-2: buka chat, lalu salin gambar terakhir.
 fn salin_gambar(auto: &UIAutomation, wa: &UIElement, nama: &str) -> Hasil<()> {
     wa.set_focus()?;
@@ -266,19 +280,22 @@ fn jumlah_elemen(auto: &UIAutomation, gpt: &UIElement) -> usize {
 }
 
 // Tahap 3: chat baru, tempel gambar, pastikan menempel, kirim setelah disetujui.
-fn tanya_chatgpt(auto: &UIAutomation, gpt: &UIElement) -> Hasil<bool> {
+fn tanya_ai(auto: &UIAutomation, gpt: &UIElement, ai: &str) -> Hasil<bool> {
     gpt.set_focus()?;
     jeda(300);
-    let baru = cari(auto, gpt, ControlType::Button)
+    // Tidak semua layanan punya tombol ini; kalau tidak ada, pakai obrolan yang terbuka.
+    if let Some(baru) = cari(auto, gpt, ControlType::Button)
         .into_iter()
-        .find(|e| e.get_name().unwrap_or_default() == "New chat")
-        .ok_or("Tombol 'New chat' tidak ditemukan.")?;
-    tekan(&baru, false)?;
-    jeda(1500);
+        .chain(cari(auto, gpt, ControlType::Hyperlink))
+        .find(|e| e.get_name().unwrap_or_default().starts_with("New chat"))
+    {
+        tekan(&baru, false)?;
+        jeda(1500);
+    }
 
-    let tanya = kolom(auto, gpt, "Ask ChatGPT")?;
+    let tanya = kolom_ai(auto, gpt)?;
     let sebelum = jumlah_elemen(auto, gpt);
-    ketik_aman(auto, "ChatGPT", &tanya, "{ctrl}v")?;
+    ketik_aman(auto, ai, &tanya, "{ctrl}v")?;
     let mut menempel = false;
     for _ in 0..10 {
         jeda(1000);
@@ -288,42 +305,57 @@ fn tanya_chatgpt(auto: &UIAutomation, gpt: &UIElement) -> Hasil<bool> {
         }
     }
     if !menempel {
-        return Err("Gambar tidak menempel di ChatGPT. Tidak ada yang dikirim.".into());
+        return Err("Gambar tidak menempel di AI itu. Tidak ada yang dikirim.".into());
     }
     jeda(2000); // beri waktu unggahan selesai
 
-    let tanya = kolom(auto, gpt, "Ask ChatGPT")?;
+    let tanya = kolom_ai(auto, gpt)?;
     tanya.set_focus()?;
-    if !di_depan(auto, "ChatGPT") {
-        return Err("ChatGPT tidak di depan. Tidak ada yang dikirim.".into());
+    if !di_depan(auto, ai) {
+        return Err("Jendela AI tidak di depan. Tidak ada yang dikirim.".into());
     }
     tanya.send_text("Jawab soal di gambar ini dengan singkat dan jelas.", 10)?;
 
-    if !setuju("Cek ChatGPT: gambarnya ada? Kirim ke ChatGPT?")? {
+    if !setuju(&format!("Cek {ai}: gambarnya ada? Kirim?"))? {
         return Ok(false);
     }
     gpt.set_focus()?;
-    let tanya = kolom(auto, gpt, "Ask ChatGPT")?;
-    ketik_aman(auto, "ChatGPT", &tanya, "{enter}")?;
+    let tanya = kolom_ai(auto, gpt)?;
+    ketik_aman(auto, ai, &tanya, "{enter}")?;
     Ok(true)
 }
 
-pub fn jalankan(nama: &str) -> Hasil<()> {
-    let nama = nama.to_lowercase();
+// "<nama chat> [pakai <ai>] [simpan <folder>]"
+pub fn jalankan(perintah: &str) -> Hasil<()> {
+    let (perintah, folder) = match perintah.split_once(" simpan ") {
+        Some((p, f)) => (p, Some(f.trim().trim_matches('"'))),
+        None => (perintah, None),
+    };
+    let (nama, ai) = perintah
+        .split_once(" pakai ")
+        .unwrap_or((perintah, "chatgpt"));
+    let nama = nama.trim().to_lowercase();
+    let ai = ai.trim();
+    // Diperiksa di awal, supaya tidak gagal setelah jawabannya jadi.
+    if let Some(f) = folder {
+        if !std::path::Path::new(f).is_dir() {
+            return Err(format!("Folder tidak ditemukan: {f}").into());
+        }
+    }
     // Saat Enter baru ditekan, jendela terdepan adalah terminal ini.
     TERMINAL.store(unsafe { GetForegroundWindow() }, SeqCst);
     let auto = UIAutomation::new()?;
     kursor::pikir();
     let wa = jendela(&auto, "WhatsApp")?;
-    let gpt = jendela(&auto, "ChatGPT")?;
+    let gpt = jendela(&auto, ai)?;
 
     println!("1. Mengambil gambar dari chat '{nama}'...");
     kursor::pikir();
     salin_gambar(&auto, &wa, &nama)?;
 
-    println!("2. Menempel ke ChatGPT...");
+    println!("2. Menempel ke {ai}...");
     kursor::pikir();
-    if !tanya_chatgpt(&auto, &gpt)? {
+    if !tanya_ai(&auto, &gpt, ai)? {
         println!("Dibatalkan.");
         return Ok(());
     }
@@ -336,6 +368,22 @@ pub fn jalankan(nama: &str) -> Hasil<()> {
     tekan(&salin, false)?;
     jeda(500);
     let jawaban = teks_clipboard().ok_or("Jawaban tidak masuk clipboard.")?;
+
+    if let Some(f) = folder {
+        println!("\n--- Jawaban ---\n{jawaban}\n---------------");
+        if !setuju(&format!("Simpan ke '{f}'?"))? {
+            println!("Tidak disimpan.");
+            return Ok(());
+        }
+        let detik = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        // Nama berbeda tiap kali, jadi file lama tidak tertimpa.
+        let jalur = std::path::Path::new(f).join(format!("jawaban-{detik}.txt"));
+        std::fs::write(&jalur, &jawaban)?;
+        println!("Disimpan: {}", jalur.display());
+        return Ok(());
+    }
 
     println!("4. Menempel ke WhatsApp...");
     wa.set_focus()?;
