@@ -508,11 +508,29 @@ fn aplikasi(nama: &str) -> Hasil<Option<PathBuf>> {
     Ok(Some(target))
 }
 
+// File yang kalau dibuka akan menjalankan program, skrip, atau pemasang.
+fn bisa_jalan(p: &Path) -> bool {
+    const JALAN: [&str; 19] = [
+        "exe", "msi", "msix", "appx", "bat", "cmd", "com", "scr", "ps1", "vbs", "vbe", "js", "jse",
+        "wsf", "hta", "reg", "jar", "py", "lnk",
+    ];
+    p.extension()
+        .is_some_and(|e| JALAN.contains(&e.to_string_lossy().to_lowercase().as_str()))
+}
+
 // `dengan` kosong = aplikasi bawaan Windows; selain itu aplikasi yang disebut pengguna.
 fn buka_dengan(daftar: &[PathBuf], dengan: &str) -> Hasil<String> {
     let pertama = daftar.first().ok_or("File tidak ditemukan.")?;
     let nama = pertama.file_name().unwrap_or_default().to_string_lossy();
     if dengan.is_empty() {
+        if bisa_jalan(pertama)
+            && !setuju(&format!(
+                "{} bisa menjalankan program atau memasang sesuatu. Lanjut?",
+                pertama.display()
+            ))?
+        {
+            return Ok("dibatalkan pengguna".into());
+        }
         Command::new("explorer.exe").arg(pertama).spawn()?;
         println!("Membuka {nama}");
         return Ok(format!("dibuka dengan aplikasi bawaan: {nama}"));
@@ -811,7 +829,14 @@ pub fn jalankan(aksi: &Value) -> Hasil<String> {
             }
             return buka_dengan(&[satu(&nama, &folder, true)?], &dengan);
         }
-        "isi_dialog" => isi_dialog(&satu(&nama, &folder, false)?)?,
+        // Di halaman web, memilih file bisa langsung mengunggahnya, jadi tanya dulu.
+        "isi_dialog" => {
+            let p = satu(&nama, &folder, false)?;
+            if !setuju(&format!("Kirim {} ke jendela pilih file?", p.display()))? {
+                return Ok("dibatalkan pengguna".into());
+            }
+            isi_dialog(&p)?;
+        }
         "hapus" => {
             let p = satu(&nama, &folder, false)?;
             if setuju(&format!("Pindahkan {} ke Recycle Bin?", p.display()))? {
