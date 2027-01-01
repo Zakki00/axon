@@ -10,8 +10,11 @@ use std::{
 
 use eframe::egui::{self, Color32, RichText};
 
+#[path = "../bicara.rs"]
+mod bicara;
 #[path = "../suara.rs"]
 mod suara;
+use bicara::Pembicara;
 use suara::{Kabar, Pendengar};
 
 const JUDUL: &str = "Axon Panel";
@@ -171,8 +174,24 @@ fn ya_tidak(ucapan: &str) -> Option<&'static str> {
     }
 }
 
+// Hanya ucapan pendek yang jelas, supaya obrolan di sekitar tidak menghentikan tugas.
+fn minta_berhenti(ucapan: &str) -> bool {
+    let teks = ucapan.to_lowercase();
+    let mut kata = teks
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|k| !k.is_empty() && !matches!(*k, "axon" | "tolong" | "dulu"));
+    matches!(
+        (kata.next(), kata.next()),
+        (
+            Some("berhenti" | "stop" | "setop" | "batal" | "batalkan"),
+            None
+        )
+    )
+}
+
 #[derive(Default)]
 struct Panel {
+    ctx: egui::Context,
     anak: Option<Anak>,
     hwnd: isize,
     kotak: Kotak,
@@ -191,6 +210,7 @@ struct Panel {
     pembuka: Option<f64>,
     // Ada selama mikrofon aktif.
     pendengar: Option<Pendengar>,
+    pembicara: Option<Pembicara>,
 }
 
 impl Panel {
@@ -203,6 +223,7 @@ impl Panel {
     }
 
     fn mulai(&mut self, ctx: &egui::Context) {
+        self.ctx = ctx.clone();
         let skala = ctx.pixels_per_point();
         // Titik ujung kursor di dalam lingkaran rumahnya.
         let rumah = (
@@ -234,9 +255,14 @@ impl Panel {
             let baris: Vec<u8> = self.sisa.drain(..=i).collect();
             let baris = String::from_utf8_lossy(&baris).trim_end().to_string();
             // Sapaan dan pesan Esc dari Axon tidak perlu memenuhi riwayat.
-            if baris.starts_with("Axon siap") {
+            if let Some(teks) = baris.strip_prefix("UCAP ") {
+                self.bicara(teks);
+            } else if baris.starts_with("Axon siap") {
                 self.status = "Siap".into();
             } else if !baris.trim().is_empty() && !baris.starts_with("Dihentikan dengan Esc") {
+                if baris == "Selesai." {
+                    self.bicara(&baris);
+                }
                 let baris = ringkas(&baris);
                 self.catat(baris);
             }
@@ -254,6 +280,7 @@ impl Panel {
         } else if pertanyaan(&sisa) {
             self.sisa.clear();
             self.catat(sisa.trim().to_string());
+            self.bicara(sisa.trim().trim_end_matches("(y/n)").trim());
             self.tanya = Some(sisa);
         }
         if mati {
@@ -272,6 +299,7 @@ impl Panel {
             self.tutup = true;
             return;
         }
+        self.diam();
         let Some(anak) = self.anak.as_mut() else {
             return;
         };
@@ -287,11 +315,30 @@ impl Panel {
 
     fn tombol_mikrofon(&mut self, ctx: &egui::Context) {
         if self.pendengar.take().is_some() {
+            self.diam();
             self.status = "Mikrofon mati".into();
         } else {
             let ctx = ctx.clone();
-            self.pendengar = Some(Pendengar::mulai(move || ctx.request_repaint()));
+            let pembicara = self.pembicara.get_or_insert_with(Pembicara::mulai).clone();
+            self.pendengar = Some(Pendengar::mulai(pembicara, move || ctx.request_repaint()));
             self.status = "Mendengarkan...".into();
+        }
+    }
+
+    // Axon hanya bersuara selama mikrofon aktif.
+    fn bicara(&self, teks: &str) {
+        // AXON_BISU=1: Axon tidak bersuara, mikrofon tetap dipakai.
+        if std::env::var("AXON_BISU").is_ok_and(|v| v == "1") {
+            return;
+        }
+        if let (Some(_), Some(p)) = (&self.pendengar, &self.pembicara) {
+            p.ucapkan(teks);
+        }
+    }
+
+    fn diam(&self) {
+        if let Some(p) = &self.pembicara {
+            p.henti();
         }
     }
 
@@ -299,8 +346,8 @@ impl Panel {
         let Some(pendengar) = &self.pendengar else {
             return;
         };
-        // Selagi bekerja, hanya jawaban atas pertanyaan yang didengarkan.
-        pendengar.jeda(!self.siap || (self.bekerja && self.tanya.is_none()));
+        // Selagi bekerja, mikrofon tetap mendengar supaya "berhenti" bisa ditangkap.
+        pendengar.jeda(!self.siap);
         let masuk: Vec<Kabar> = pendengar.kabar.try_iter().collect();
         for kabar in masuk {
             match kabar {
@@ -309,7 +356,12 @@ impl Panel {
                     // Hanya ke riwayat, supaya status tidak tertimpa.
                     self.riwayat
                         .push(format!("Transkripsi {:.1} dtk", lama.as_secs_f32()));
-                    self.ucapan(&teks);
+                    if self.bekerja && minta_berhenti(&teks) {
+                        let ctx = self.ctx.clone();
+                        self.berhenti(&ctx);
+                    } else {
+                        self.ucapan(&teks);
+                    }
                 }
                 Kabar::Gagal(e) => self.catat(e),
                 Kabar::Mati(e) => {
@@ -352,6 +404,7 @@ impl Panel {
     }
 
     fn berhenti(&mut self, ctx: &egui::Context) {
+        self.diam();
         if let Some(mut anak) = self.anak.take() {
             let _ = anak.proses.kill();
             let _ = anak.proses.wait();

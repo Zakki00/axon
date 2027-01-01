@@ -529,6 +529,10 @@ pub(crate) fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                     }
                     let laporan = aksi["teks"].as_str().unwrap_or("Selesai.");
                     println!("{laporan}");
+                    // Baris khusus untuk panel: jawaban utuh dalam satu baris, untuk disuarakan.
+                    if std::env::var_os("AXON_PANEL").is_some() {
+                        println!("UCAP {}", laporan.replace(['\r', '\n'], " "));
+                    }
                     sesi.obrolan
                         .push(format!("Pengguna: {tugas}\nAxon: {laporan}"));
                     if sesi.obrolan.len() > 6 {

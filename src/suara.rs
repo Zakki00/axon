@@ -14,6 +14,8 @@ use std::{
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use reqwest::blocking::{multipart, Client};
 
+use crate::bicara::Pembicara;
+
 type Galat = Box<dyn std::error::Error>;
 
 // Lama diam yang dianggap akhir kalimat.
@@ -43,13 +45,13 @@ pub struct Pendengar {
 
 impl Pendengar {
     // `bangunkan` dipanggil setiap ada kabar, supaya bilah digambar ulang.
-    pub fn mulai(bangunkan: impl Fn() + Send + 'static) -> Self {
+    pub fn mulai(pembicara: Pembicara, bangunkan: impl Fn() + Send + 'static) -> Self {
         let (kirim, kabar) = channel();
         let jeda = Arc::new(AtomicBool::new(false));
         let henti = Arc::new(AtomicBool::new(false));
         let (j, h) = (jeda.clone(), henti.clone());
         thread::spawn(move || {
-            if let Err(e) = dengarkan(&kirim, &j, &h, &bangunkan) {
+            if let Err(e) = dengarkan(&kirim, &j, &h, &pembicara, &bangunkan) {
                 let _ = kirim.send(Kabar::Mati(e.to_string()));
                 bangunkan();
             }
@@ -103,6 +105,7 @@ fn dengarkan(
     kirim: &Sender<Kabar>,
     jeda: &AtomicBool,
     henti: &AtomicBool,
+    pembicara: &Pembicara,
     bangunkan: &impl Fn(),
 ) -> Result<(), Galat> {
     let alat = cpal::default_host()
@@ -126,6 +129,8 @@ fn dengarkan(
         .ok()
         .and_then(|j| j.parse().ok())
         .unwrap_or(DIAM_MS);
+    // AXON_TANPA_SELA=1 untuk pemakai speaker: suara Axon tidak ikut dianggap ucapan.
+    let tanpa_sela = env::var("AXON_TANPA_SELA").is_ok_and(|v| v == "1");
     let mut sisa: Vec<f32> = Vec::new();
     // Sedikit suara sebelum bicara terdeteksi, supaya suku kata pertama tidak terpotong.
     let mut awalan: VecDeque<Vec<f32>> = VecDeque::new();
@@ -139,7 +144,7 @@ fn dengarkan(
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return Err("Mikrofon terputus.".into()),
         }
-        if jeda.load(Ordering::Relaxed) {
+        if jeda.load(Ordering::Relaxed) || (tanpa_sela && pembicara.sedang()) {
             sisa.clear();
             awalan.clear();
             ucapan.clear();
@@ -160,7 +165,12 @@ fn dengarkan(
                 if awalan.len() > 10 {
                     awalan.pop_front();
                 }
-                if keras >= 3 {
+                // Selagi Axon bicara, butuh bunyi lebih lama supaya ketukan tidak menyela.
+                let sela = pembicara.sedang();
+                if keras >= if sela { 8 } else { 3 } {
+                    if sela {
+                        pembicara.henti();
+                    }
                     ucapan = awalan.drain(..).flatten().collect();
                     (bersuara, diam) = (keras, 0);
                 }
