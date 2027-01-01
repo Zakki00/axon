@@ -10,6 +10,10 @@ use std::{
 
 use eframe::egui::{self, Color32, RichText};
 
+#[path = "../suara.rs"]
+mod suara;
+use suara::{Kabar, Pendengar};
+
 const JUDUL: &str = "Axon Panel";
 const LEBAR: f32 = 740.0;
 // Teks status yang lebih panjang dari ini dibaca di kartu riwayat.
@@ -140,6 +144,33 @@ fn pertanyaan(sisa: &str) -> bool {
         .any(|akhir| sisa.ends_with(akhir))
 }
 
+// "Ya, tutup" atau "oh ya, silakan" dihitung setuju. Kalimat yang memuat kata lain
+// (misalnya "ya, tapi jangan") tidak dianggap jawaban.
+fn ya_tidak(ucapan: &str) -> Option<&'static str> {
+    let kata: Vec<&str> = ucapan
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|k| !k.is_empty())
+        .collect();
+    const PELENGKAP: [&str; 8] = [
+        "oh",
+        "oke",
+        "silakan",
+        "silahkan",
+        "tutup",
+        "lanjut",
+        "lanjutkan",
+        "boleh",
+    ];
+    let setuju = |k: &&str| *k == "ya" || *k == "iya";
+    if kata.iter().any(setuju) && kata.iter().all(|k| setuju(k) || PELENGKAP.contains(k)) {
+        Some("y")
+    } else if matches!(kata.first(), Some(&("tidak" | "jangan" | "batal"))) {
+        Some("n")
+    } else {
+        None
+    }
+}
+
 #[derive(Default)]
 struct Panel {
     anak: Option<Anak>,
@@ -158,6 +189,8 @@ struct Panel {
     mouse_ditekan: bool,
     // Waktu mulai animasi pembuka; None kalau sudah selesai.
     pembuka: Option<f64>,
+    // Ada selama mikrofon aktif.
+    pendengar: Option<Pendengar>,
 }
 
 impl Panel {
@@ -249,6 +282,72 @@ impl Panel {
             self.status = "Bekerja...".into();
             self.bekerja = true;
             self.tanya = None;
+        }
+    }
+
+    fn tombol_mikrofon(&mut self, ctx: &egui::Context) {
+        if self.pendengar.take().is_some() {
+            self.status = "Mikrofon mati".into();
+        } else {
+            let ctx = ctx.clone();
+            self.pendengar = Some(Pendengar::mulai(move || ctx.request_repaint()));
+            self.status = "Mendengarkan...".into();
+        }
+    }
+
+    fn dengar(&mut self) {
+        let Some(pendengar) = &self.pendengar else {
+            return;
+        };
+        // Selagi bekerja, hanya jawaban atas pertanyaan yang didengarkan.
+        pendengar.jeda(!self.siap || (self.bekerja && self.tanya.is_none()));
+        let masuk: Vec<Kabar> = pendengar.kabar.try_iter().collect();
+        for kabar in masuk {
+            match kabar {
+                Kabar::Memproses => self.status = "Memproses suara...".into(),
+                Kabar::Teks(teks, lama) => {
+                    // Hanya ke riwayat, supaya status tidak tertimpa.
+                    self.riwayat
+                        .push(format!("Transkripsi {:.1} dtk", lama.as_secs_f32()));
+                    self.ucapan(&teks);
+                }
+                Kabar::Gagal(e) => self.catat(e),
+                Kabar::Mati(e) => {
+                    self.catat(e);
+                    self.pendengar = None;
+                }
+            }
+        }
+    }
+
+    // Ucapan diperlakukan seperti ketikan yang langsung di-Enter.
+    fn ucapan(&mut self, teks: &str) {
+        let teks = teks.replace(['\r', '\n'], " ");
+        let teks = teks.trim().trim_end_matches(['.', '!', '?', ',']);
+        if !self.siap || (self.bekerja && self.tanya.is_none()) {
+            return;
+        }
+        if teks.is_empty() {
+            self.status = "Mendengarkan...".into();
+            return;
+        }
+        let kecil = teks.to_lowercase();
+        let jawaban = match self.tanya.as_deref() {
+            // Konfirmasi hanya menerima kata yang persis, supaya tidak salah setuju.
+            Some(t) if t.ends_with("(y/n) ") => ya_tidak(&kecil),
+            Some(t) if t.ends_with("Jawabanmu: ") => match kecil.as_str() {
+                "simpan" => Some("s"),
+                "jangan simpan" => Some("t"),
+                "biarkan" => Some("b"),
+                _ => None,
+            },
+            _ => Some(teks),
+        };
+        match jawaban {
+            Some(jawaban) => self.kirim(jawaban),
+            None => self.catat(format!(
+                "Terdengar \"{teks}\", ucapkan pilihan yang ditanyakan."
+            )),
         }
     }
 
@@ -380,7 +479,13 @@ impl Panel {
 
         // Mikrofon bergaya garis.
         let m = egui::pos2(x0 + 128.0, y);
-        pendar(m, klik_suara.hovered());
+        pendar(m, klik_suara.hovered() || self.pendengar.is_some());
+        // Jingga selama mikrofon aktif.
+        let pena = if self.pendengar.is_some() {
+            egui::Stroke::new(1.8_f32, Color32::from_rgb(255, 138, 52))
+        } else {
+            pena
+        };
         pelukis.rect_stroke(
             egui::Rect::from_center_size(m - egui::vec2(0.0, 3.5), egui::vec2(7.5, 12.5)),
             4,
@@ -463,7 +568,13 @@ impl Panel {
         if klik_status.clicked() {
             self.buka_riwayat = !self.buka_riwayat;
         }
-        klik_suara.on_hover_text("Suara dikerjakan di tahap berikutnya");
+        if klik_suara
+            .on_hover_text("Nyalakan atau matikan mikrofon")
+            .clicked()
+        {
+            let ctx = ui.ctx().clone();
+            self.tombol_mikrofon(&ctx);
+        }
         if klik_henti.clicked() && self.bekerja {
             let ctx = ui.ctx().clone();
             self.berhenti(&ctx);
@@ -851,6 +962,7 @@ impl eframe::App for Panel {
             return;
         }
         self.baca(ctx);
+        self.dengar();
         // Proses Axon bisa selesai sesaat setelah keluaran terakhirnya, jadi diperiksa berkala.
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
 
