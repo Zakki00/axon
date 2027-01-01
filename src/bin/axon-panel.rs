@@ -11,7 +11,9 @@ use std::{
 use eframe::egui::{self, Color32, RichText};
 
 const JUDUL: &str = "Axon Panel";
-const LEBAR: f32 = 620.0;
+const LEBAR: f32 = 740.0;
+// Teks status yang lebih panjang dari ini dibaca di kartu riwayat.
+const MUAT: usize = 34;
 const TINGGI: f32 = 64.0;
 // Ruang di sekeliling kapsul untuk pendar garis tepinya.
 const TEPI: f32 = 6.0;
@@ -29,12 +31,21 @@ struct Kotak {
     bawah: i32,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct Titik {
+    x: i32,
+    y: i32,
+}
+
 #[link(name = "user32")]
 unsafe extern "system" {
     fn FindWindowW(kelas: *const u16, judul: *const u16) -> isize;
     fn GetSystemMetrics(nomor: i32) -> i32;
     fn SetWindowPos(h: isize, di_atas: isize, x: i32, y: i32, w: i32, t: i32, f: u32) -> i32;
     fn AllowSetForegroundWindow(pid: u32) -> i32;
+    fn GetAsyncKeyState(tombol: i32) -> i16;
+    fn GetCursorPos(titik: *mut Titik) -> i32;
 }
 
 // Posisi bilah dalam piksel layar: tengah atas.
@@ -144,6 +155,9 @@ struct Panel {
     siap: bool,
     buka_riwayat: bool,
     tutup: bool,
+    mouse_ditekan: bool,
+    // Waktu mulai animasi pembuka; None kalau sudah selesai.
+    pembuka: Option<f64>,
 }
 
 impl Panel {
@@ -159,7 +173,7 @@ impl Panel {
         let skala = ctx.pixels_per_point();
         // Titik ujung kursor di dalam lingkaran rumahnya.
         let rumah = (
-            self.kotak.kiri + ((TEPI + 568.0) * skala) as i32,
+            self.kotak.kiri + ((TEPI + 690.0) * skala) as i32,
             self.kotak.atas + (24.0 * skala) as i32,
         );
         self.sisa.clear();
@@ -197,6 +211,10 @@ impl Panel {
         let sisa = String::from_utf8_lossy(&self.sisa).into_owned();
         if sisa == "> " {
             self.sisa.clear();
+            if self.bekerja && self.status.chars().count() > MUAT {
+                self.buka_riwayat = true;
+                self.status = "Jawaban ada di riwayat".into();
+            }
             self.siap = true;
             self.bekerja = false;
             self.tanya = None;
@@ -257,9 +275,9 @@ impl Panel {
         let tutup = petak(10.0, 58.0);
         let henti = petak(57.0, 105.0);
         let suara = petak(104.0, 152.0);
-        let ketik = petak(155.0, 430.0);
-        let status = petak(442.0, 553.0);
-        let rumah = egui::pos2(x0 + 574.0, y);
+        let ketik = petak(155.0, 408.0);
+        let status = petak(421.0, 720.0);
+        let rumah = egui::pos2(x0 + 696.0, y);
 
         let klik = |ui: &mut egui::Ui, nama: &str, petak: egui::Rect| {
             ui.interact(petak, egui::Id::new(nama), egui::Sense::click())
@@ -282,16 +300,17 @@ impl Panel {
                 (Color32::from_rgb(54, 50, 76), Color32::from_rgb(30, 28, 44))
             }
         };
-        // Tiga tombol kiri melengkung "(" dengan celah yang sama.
-        for (kiri, disorot) in [
-            (8.0, klik_tutup.hovered()),
-            (55.0, klik_henti.hovered() && self.bekerja),
-            (102.0, klik_suara.hovered()),
+        // Tiga tombol kiri: sisi kiri cembung setengah lingkaran, sisi kanan cekung memeluk
+        // lingkaran bagian berikutnya. Angka pertama adalah pusat lingkaran sisi kiri.
+        for (pusat, disorot) in [
+            (28.0, klik_tutup.hovered()),
+            (75.0, klik_henti.hovered() && self.bekerja),
+            (122.0, klik_suara.hovered()),
         ] {
             bentuk(
                 &pelukis,
-                (x0 + kiri, LENGKUNG),
-                (x0 + kiri + 42.0, LENGKUNG),
+                Sisi(x0 + pusat, -JARI),
+                Sisi(x0 + pusat + LANGKAH, -(JARI + CELAH)),
                 y,
                 warna(disorot),
                 garis,
@@ -304,19 +323,19 @@ impl Panel {
         } else {
             garis
         };
-        let gelap = (Color32::from_rgb(12, 12, 18), Color32::from_rgb(18, 17, 27));
+        let gelap = (Color32::from_rgb(34, 32, 48), Color32::from_rgb(22, 21, 32));
         bentuk(
             &pelukis,
-            (x0 + 149.0, LENGKUNG),
-            (x0 + 437.0, -LENGKUNG),
+            Sisi(x0 + 169.0, -JARI),
+            Sisi(x0 + 394.0, JARI),
             y,
             gelap,
             tepi,
         );
         bentuk(
             &pelukis,
-            (x0 + 442.0, -LENGKUNG),
-            (x0 + 600.0, -LENGKUNG),
+            Sisi(x0 + 394.0, JARI + CELAH),
+            Sisi(x0 + 700.0, JARI),
             y,
             warna(klik_status.hovered()),
             garis,
@@ -342,18 +361,7 @@ impl Panel {
         // Logo Axon (juga tombol tutup): huruf A dari garis dengan titik-titik saraf.
         let l = egui::pos2(x0 + 34.0, y);
         pendar(l, klik_tutup.hovered());
-        let puncak = l + egui::vec2(0.0, -9.0);
-        let kaki_kiri = l + egui::vec2(-8.5, 8.0);
-        let kaki_kanan = l + egui::vec2(8.5, 8.0);
-        let inti = l + egui::vec2(0.0, 3.0);
-        pelukis.add(egui::Shape::line(
-            vec![kaki_kiri, puncak, kaki_kanan],
-            egui::Stroke::new(2.2_f32, terang),
-        ));
-        pelukis.circle_filled(inti, 2.6, UNGU);
-        for titik in [puncak, kaki_kiri, kaki_kanan] {
-            pelukis.circle_filled(titik, 2.2, terang);
-        }
+        logo(&pelukis, l, 1.0, 1.0);
 
         // Berhenti: kotak di dalam cincin; menyala jingga hanya saat ada tugas.
         let h = egui::pos2(x0 + 81.0, y);
@@ -399,25 +407,31 @@ impl Panel {
         } else {
             Color32::from_rgb(74, 222, 158)
         };
-        pelukis.circle_filled(egui::pos2(x0 + 449.0, y), 3.5, titik_status);
+        pelukis.circle_filled(egui::pos2(x0 + 427.0, y), 3.5, titik_status);
 
         let teks = if self.tanya.is_some() {
-            "Menjawab?".to_string()
+            "Menunggu jawaban".to_string()
         } else {
-            self.status.chars().take(12).collect()
+            self.status.clone()
         };
-        pelukis.text(
-            egui::pos2(x0 + 503.0, y),
-            egui::Align2::CENTER_CENTER,
+        // Satu baris; yang kepanjangan dipotong dengan "…" dan lengkapnya ada di riwayat.
+        let mut susunan = egui::text::LayoutJob::simple_singleline(
             teks,
             egui::FontId::proportional(13.5),
+            Color32::from_gray(225),
+        );
+        susunan.wrap = egui::text::TextWrapping::truncate_at_width(236.0);
+        let tulisan = pelukis.layout_job(susunan);
+        pelukis.galley(
+            egui::pos2(x0 + 437.0, y - tulisan.size().y / 2.0),
+            tulisan,
             Color32::from_gray(225),
         );
 
         // Rumah kursor. Selagi bekerja, lingkaran inilah yang berputar.
         pelukis.circle(
             rumah,
-            16.0,
+            15.0,
             Color32::from_rgb(10, 10, 14),
             egui::Stroke::new(2.0_f32, UNGU),
         );
@@ -426,7 +440,7 @@ impl Panel {
             for i in 0..24 {
                 let titik = |n: i32| {
                     let sudut = waktu * 4.0 + n as f32 * 0.16;
-                    rumah + egui::vec2(sudut.cos(), sudut.sin()) * 16.0
+                    rumah + egui::vec2(sudut.cos(), sudut.sin()) * 15.0
                 };
                 let alfa = (i * 255 / 23) as u8;
                 let warna = Color32::from_rgba_unmultiplied(230, 215, 255, alfa);
@@ -443,6 +457,9 @@ impl Panel {
             }
             kotak.request_focus();
         }
+        if kotak.clicked() {
+            self.buka_riwayat = false;
+        }
         if klik_status.clicked() {
             self.buka_riwayat = !self.buka_riwayat;
         }
@@ -456,6 +473,62 @@ impl Panel {
         }
     }
 
+    // Lingkaran berlogo turun dari atas, lalu membuka ke kiri dan kanan seperti tirai.
+    fn animasi_pembuka(&mut self, ctx: &egui::Context) {
+        const TURUN: f32 = 0.45;
+        const JEDA: f32 = 0.2;
+        const MEKAR: f32 = 0.6;
+        let lama = (ctx.input(|i| i.time) - self.pembuka.unwrap_or(0.0)) as f32;
+
+        // Turun: jendelanya digeser, dengan sedikit pantulan di akhir.
+        let t = (lama / TURUN).clamp(0.0, 1.0) - 1.0;
+        let turun = 1.0 + 2.2 * t * t * t + 1.2 * t * t;
+        let k = self.kotak;
+        let tinggi = k.bawah - k.atas;
+        // Dari -tinggi (tersembunyi) sampai posisi akhirnya.
+        let y = -tinggi + ((k.atas + tinggi) as f32 * turun) as i32;
+        unsafe { SetWindowPos(self.hwnd, -1, k.kiri, y, k.kanan - k.kiri, tinggi, 0x10) };
+
+        // Mekar: lebar kapsul tumbuh dari lingkaran menjadi selebar bilah.
+        let m = ((lama - TURUN - JEDA) / MEKAR).clamp(0.0, 1.0);
+        let m = m * m * (3.0 - 2.0 * m);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                let penuh = ui.ctx().screen_rect().shrink(TEPI);
+                let lebar = penuh.height() + (penuh.width() - penuh.height()) * m;
+                let kapsul =
+                    egui::Rect::from_center_size(penuh.center(), egui::vec2(lebar, penuh.height()));
+                ui.painter().rect(
+                    kapsul,
+                    26,
+                    LATAR,
+                    egui::Stroke::new(1.5_f32, UNGU),
+                    egui::StrokeKind::Inside,
+                );
+                if m > 0.0 {
+                    // Isi bilah tersingkap sebatas lebar kapsul saat ini.
+                    ui.set_clip_rect(kapsul.shrink(3.0));
+                    self.isi_bilah(ui);
+                }
+                let pudar = (1.0 - m * 2.5).clamp(0.0, 1.0);
+                if pudar > 0.0 {
+                    let pelukis = ui.ctx().layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground,
+                        egui::Id::new("logo_pembuka"),
+                    ));
+                    logo(&pelukis, penuh.center(), 1.5, pudar);
+                }
+            });
+
+        if lama >= TURUN + JEDA + MEKAR {
+            self.pembuka = None;
+            // Axon dinyalakan setelah bilah terbuka, supaya kursornya tidak muncul duluan.
+            self.mulai(ctx);
+        }
+        ctx.request_repaint();
+    }
+
     // Riwayat dan pertanyaan tampil sebagai kartu ringkas di atas bilah. Bilahnya sendiri
     // tidak pernah berubah ukuran.
     fn kartu(&mut self, ctx: &egui::Context) {
@@ -463,6 +536,12 @@ impl Panel {
             return;
         }
         let skala = ctx.pixels_per_point();
+        if self.tanya.is_none() && self.diklik_di_luar(skala) {
+            self.buka_riwayat = false;
+            return;
+        }
+        // Klik di luar tidak mengirim kabar ke bilah, jadi mouse diperiksa berkala.
+        ctx.request_repaint_after(std::time::Duration::from_millis(40));
         let posisi = egui::pos2(
             self.kotak.kiri as f32 / skala + TEPI,
             self.kotak.bawah as f32 / skala + 6.0,
@@ -493,6 +572,27 @@ impl Panel {
         });
     }
 
+    // true tepat saat tombol kiri mouse mulai ditekan di luar bilah dan kartu.
+    fn diklik_di_luar(&mut self, skala: f32) -> bool {
+        let ditekan = unsafe { GetAsyncKeyState(1) } < 0;
+        let baru = ditekan && !self.mouse_ditekan;
+        self.mouse_ditekan = ditekan;
+        let mut titik = Titik::default();
+        if !baru || unsafe { GetCursorPos(&mut titik) } == 0 {
+            return false;
+        }
+        let Titik { x, y } = titik;
+        let bilah = self.kotak;
+        let di_bilah = x >= bilah.kiri && x < bilah.kanan && y >= bilah.atas && y < bilah.bawah;
+        let kiri = bilah.kiri + (TEPI * skala) as i32;
+        let atas = bilah.bawah + (6.0 * skala) as i32;
+        let di_kartu = x >= kiri
+            && x < kiri + (KARTU[0] * skala) as i32
+            && y >= atas
+            && y < atas + (KARTU[1] * skala) as i32;
+        !di_bilah && !di_kartu
+    }
+
     fn isi_kartu(&mut self, ui: &mut egui::Ui) {
         let tanya = self.tanya.clone();
         ui.horizontal(|ui| {
@@ -503,10 +603,10 @@ impl Panel {
             };
             ui.label(RichText::new(judul).strong().color(UNGU));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if tanya.is_none() && ui.button("Tutup").clicked() {
+                if tanya.is_none() && tombol_ikon(ui, "Tutup", Ikon::Tutup).clicked() {
                     self.buka_riwayat = false;
                 }
-                if ui.button("Salin").clicked() {
+                if tombol_ikon(ui, "Salin semua", Ikon::Salin).clicked() {
                     ui.ctx().copy_text(self.riwayat.join("\n"));
                 }
             });
@@ -536,6 +636,9 @@ impl Panel {
             .auto_shrink(false)
             .stick_to_bottom(true)
             .show(ui, |ui| {
+                if self.riwayat.is_empty() {
+                    ui.label(RichText::new("Belum ada riwayat.").weak());
+                }
                 let mulai = self.riwayat.len().saturating_sub(30);
                 for baris in &self.riwayat[mulai..] {
                     let teks = RichText::new(baris).size(12.5);
@@ -549,42 +652,44 @@ impl Panel {
     }
 }
 
-// Lengkungan sisi tiap bagian. Semua sisi memakai angka yang sama supaya celahnya rata.
-const LENGKUNG: f32 = 13.0;
-// Jarak antarbagian di tengah tinggi bilah, sesuai posisi yang dipakai di `isi_bilah`.
+// Jari-jari ujung bagian (setengah tingginya), jarak antarbagian, dan jarak antarpusat tombol.
+const JARI: f32 = 20.0;
 const CELAH: f32 = 5.0;
+const LANGKAH: f32 = 47.0;
 
-// Satu bagian bilah. Tiap sisi diberi (x di tengah, jarak geser di ujung atas dan bawah).
+// Sisi berupa busur lingkaran: (x pusatnya, jari-jari). Jari-jari negatif melengkung ke kiri.
+#[derive(Clone, Copy)]
+struct Sisi(f32, f32);
+
+// Satu bagian bilah. Sisi yang bertetangga memakai pusat yang sama, sehingga celahnya rata.
 // Diisi per irisan mendatar dengan gradasi (warna atas, warna bawah).
 fn bentuk(
     pelukis: &egui::Painter,
-    kiri: (f32, f32),
-    kanan: (f32, f32),
+    kiri: Sisi,
+    kanan: Sisi,
     y: f32,
     (atas, bawah): (Color32, Color32),
     garis: egui::Stroke,
 ) {
-    const N: u32 = 24;
-    // `arah` 1 untuk sisi kiri dan -1 untuk sisi kanan: ke sisi mana bagian ini menyusut.
-    let titik = |(x, geser): (f32, f32), arah: f32, i: u32| {
-        let n = i as f32 / N as f32 * 2.0 - 1.0;
-        // Di bagian yang miring, jarak mendatar harus diperlebar supaya celah tegak lurusnya
-        // tetap sama dengan celah di tengah.
-        let miring = 2.0 * geser * n / 20.0;
-        let tambah = CELAH / 2.0 * ((1.0 + miring * miring).sqrt() - 1.0);
-        egui::pos2(x + geser * n * n + arah * tambah, y + 20.0 * n)
+    const N: u32 = 36;
+    // Dicuplik menurut sudut, supaya lengkungan di ujung atas dan bawah tetap halus.
+    let titik = |Sisi(pusat, jari): Sisi, i: u32| {
+        let sudut = (i as f32 / N as f32 - 0.5) * std::f32::consts::PI;
+        let dy = JARI * sudut.sin();
+        let dx = (jari * jari - dy * dy).max(0.0).sqrt();
+        egui::pos2(pusat + jari.signum() * dx, y + dy)
     };
     let mut isian = egui::Mesh::default();
     for i in 0..=N {
-        let t = i as f32 / N as f32;
+        let t = (titik(kiri, i).y - y + JARI) / (2.0 * JARI);
         let campur = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t) as u8;
         let warna = Color32::from_rgb(
             campur(atas.r(), bawah.r()),
             campur(atas.g(), bawah.g()),
             campur(atas.b(), bawah.b()),
         );
-        isian.colored_vertex(titik(kiri, 1.0, i), warna);
-        isian.colored_vertex(titik(kanan, -1.0, i), warna);
+        isian.colored_vertex(titik(kiri, i), warna);
+        isian.colored_vertex(titik(kanan, i), warna);
     }
     for i in 0..N {
         let a = i * 2;
@@ -593,10 +698,25 @@ fn bentuk(
     }
     pelukis.add(egui::Shape::mesh(isian));
     let tepi: Vec<egui::Pos2> = (0..=N)
-        .map(|i| titik(kiri, 1.0, i))
-        .chain((0..=N).rev().map(|i| titik(kanan, -1.0, i)))
+        .map(|i| titik(kiri, i))
+        .chain((0..=N).rev().map(|i| titik(kanan, i)))
         .collect();
     pelukis.add(egui::Shape::closed_line(tepi, garis));
+}
+
+// Logo Axon: huruf A dari garis dengan titik-titik saraf.
+fn logo(pelukis: &egui::Painter, pusat: egui::Pos2, skala: f32, pudar: f32) {
+    let terang = Color32::from_rgb(226, 218, 255).gamma_multiply(pudar);
+    let di = |x: f32, y: f32| pusat + egui::vec2(x, y) * skala;
+    let (puncak, kiri, kanan) = (di(0.0, -9.0), di(-8.5, 8.0), di(8.5, 8.0));
+    pelukis.add(egui::Shape::line(
+        vec![kiri, puncak, kanan],
+        egui::Stroke::new(2.2 * skala, terang),
+    ));
+    pelukis.circle_filled(di(0.0, 3.0), 2.6 * skala, UNGU.gamma_multiply(pudar));
+    for titik in [puncak, kiri, kanan] {
+        pelukis.circle_filled(titik, 2.2 * skala, terang);
+    }
 }
 
 // Titik ke-s di keliling kapsul beserta arah keluarnya.
@@ -663,6 +783,39 @@ fn cahaya(ctx: &egui::Context) {
     }
 }
 
+enum Ikon {
+    Salin,
+    Tutup,
+}
+
+// Tombol ikon yang digambar sendiri, karena huruf bawaan tidak punya semua simbol.
+fn tombol_ikon(ui: &mut egui::Ui, keterangan: &str, ikon: Ikon) -> egui::Response {
+    let (petak, tombol) = ui.allocate_exact_size(egui::vec2(26.0, 22.0), egui::Sense::click());
+    let pelukis = ui.painter();
+    if tombol.hovered() {
+        pelukis.rect_filled(petak, 6, Color32::from_rgb(72, 56, 124));
+    }
+    let c = petak.center();
+    let pena = egui::Stroke::new(1.5_f32, Color32::from_rgb(226, 218, 255));
+    match ikon {
+        Ikon::Tutup => {
+            for arah in [1.0_f32, -1.0] {
+                let ujung = egui::vec2(5.0, 5.0 * arah);
+                pelukis.line_segment([c - ujung, c + ujung], pena);
+            }
+        }
+        Ikon::Salin => {
+            let ukuran = egui::vec2(8.0, 10.0);
+            let belakang = egui::Rect::from_center_size(c + egui::vec2(2.0, -2.0), ukuran);
+            let depan = egui::Rect::from_center_size(c + egui::vec2(-2.0, 2.0), ukuran);
+            pelukis.rect_stroke(belakang, 2, pena, egui::StrokeKind::Middle);
+            // Isi lembar depan menutupi garis lembar belakang.
+            pelukis.rect(depan, 2, LATAR, pena, egui::StrokeKind::Middle);
+        }
+    }
+    tombol.on_hover_text(keterangan)
+}
+
 impl eframe::App for Panel {
     // Sudut di luar kapsul dibuat tembus pandang.
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
@@ -684,14 +837,18 @@ impl eframe::App for Panel {
                     self.hwnd,
                     -1,
                     k.kiri,
-                    k.atas,
+                    -(k.bawah - k.atas), // mulai dari luar layar, di atas
                     k.kanan - k.kiri,
                     k.bawah - k.atas,
                     0x10,
                 )
             };
             self.status = "Siap".into();
-            self.mulai(ctx);
+            self.pembuka = Some(ctx.input(|i| i.time));
+        }
+        if self.pembuka.is_some() {
+            self.animasi_pembuka(ctx);
+            return;
         }
         self.baca(ctx);
         // Proses Axon bisa selesai sesaat setelah keluaran terakhirnya, jadi diperiksa berkala.
@@ -724,6 +881,50 @@ impl eframe::App for Panel {
     }
 }
 
+// Ikon taskbar: logo Axon di kotak gelap bersudut bulat, digambar langsung per piksel.
+fn ikon() -> egui::IconData {
+    const N: u32 = 64;
+    // Jarak titik p ke ruas garis a-b.
+    let jarak = |p: egui::Pos2, a: egui::Pos2, b: egui::Pos2| {
+        let (ap, ab) = (p - a, b - a);
+        let t = (ap.dot(ab) / ab.length_sq().max(0.001)).clamp(0.0, 1.0);
+        (ap - ab * t).length()
+    };
+    let puncak = egui::pos2(32.0, 13.0);
+    let (kiri, kanan) = (egui::pos2(14.0, 49.0), egui::pos2(50.0, 49.0));
+    let inti = egui::pos2(32.0, 38.0);
+    let mut rgba = Vec::with_capacity((N * N * 4) as usize);
+    for y in 0..N {
+        for x in 0..N {
+            let p = egui::pos2(x as f32 + 0.5, y as f32 + 0.5);
+            // Seberapa tertutup piksel ini oleh bentuk sejauh d dari tepinya (anti-alias).
+            let isi = |d: f32| (0.5 - d).clamp(0.0, 1.0);
+            let sudut = egui::vec2((p.x - 32.0).abs() - 18.0, (p.y - 32.0).abs() - 18.0);
+            let badan = isi(sudut.max(egui::Vec2::ZERO).length() - 13.0);
+            let huruf = isi(jarak(p, kiri, puncak).min(jarak(p, puncak, kanan)) - 3.0);
+            let simpul = [puncak, kiri, kanan]
+                .iter()
+                .fold(0.0_f32, |a, &t| a.max(isi((p - t).length() - 5.5)));
+            let mut warna = [22.0, 20.0, 34.0];
+            for (cat, tutup) in [
+                ([226.0, 218.0, 255.0], huruf.max(simpul)),
+                ([139.0, 92.0, 246.0], isi((p - inti).length() - 6.0)),
+            ] {
+                for i in 0..3 {
+                    warna[i] += (cat[i] - warna[i]) * tutup;
+                }
+            }
+            rgba.extend(warna.map(|w| w as u8));
+            rgba.push((badan * 255.0) as u8);
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: N,
+        height: N,
+    }
+}
+
 fn main() -> eframe::Result {
     let pilihan = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -731,6 +932,7 @@ fn main() -> eframe::Result {
             .with_always_on_top()
             .with_resizable(false)
             .with_transparent(true)
+            .with_icon(ikon())
             .with_inner_size([LEBAR, TINGGI]),
         ..Default::default()
     };
