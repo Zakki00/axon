@@ -184,9 +184,39 @@ pub(crate) fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
             );
             sesi.atur_sendiri |= matches!(
                 aksi["aksi"].as_str(),
-                Some("split" | "susun" | "tutup_semua" | "tutup_banyak")
+                Some("split" | "susun" | "tutup_semua" | "tutup_banyak" | "buka_banyak")
             );
             match aksi["aksi"].as_str() {
+                Some("buka_banyak") => {
+                    // Semua dibuka dulu, layar ditata sekali di akhir.
+                    let mut terakhir = None;
+                    let mut gagal_buka = Vec::new();
+                    for app in aksi["app"].as_array().into_iter().flatten() {
+                        let app = app.as_str().unwrap_or("");
+                        println!("Membuka {app}...");
+                        let dibuka =
+                            if matches!(app, "notepad" | "kalkulator" | "explorer" | "chrome") {
+                                buka(&auto, app)
+                            } else {
+                                buka_terpasang(&auto, app)
+                            };
+                        match dibuka {
+                            Ok(j) => terakhir = Some(j),
+                            Err(e) => gagal_buka.push(format!("{app}: {e}")),
+                        }
+                    }
+                    if let Some(j) = terakhir {
+                        bawa_ke_depan(&j);
+                        atur_dulu(&terminal, None);
+                    }
+                    if !gagal_buka.is_empty() {
+                        println!("Gagal dibuka: {}", gagal_buka.join("; "));
+                        catat(&format!("GAGAL: {}", gagal_buka.join("; ")));
+                    }
+                    sesi.obrolan
+                        .push(format!("Pengguna: {tugas}\nAxon: {aksi}"));
+                    return Ok(true);
+                }
                 Some("buka") => {
                     let app = aksi["app"].as_str().unwrap_or("");
                     if sudah_dibuka.iter().any(|a| a == app) {
@@ -291,6 +321,7 @@ pub(crate) fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                         io::stdin().read_line(&mut jawab)?;
                         if !jawab.trim().eq_ignore_ascii_case("y") {
                             println!("Dibatalkan.");
+                            sesi.laporan = "GAGAL: dibatalkan pengguna".into();
                             return Ok(true);
                         }
                     }
@@ -397,6 +428,7 @@ pub(crate) fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                     for (target, label) in urutan {
                         if !klik_elemen(jendela.as_ref(), target, label)? {
                             println!("Dibatalkan.");
+                            sesi.laporan = "GAGAL: dibatalkan pengguna".into();
                             return Ok(true);
                         }
                         thread::sleep(Duration::from_millis(100));
@@ -416,6 +448,7 @@ pub(crate) fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                     }
                     if !mouse(j, &aksi, &elemen, gambar.as_ref())? {
                         println!("Dibatalkan.");
+                        sesi.laporan = "GAGAL: dibatalkan pengguna".into();
                         return Ok(true);
                     }
                     if gambar.is_some() {
@@ -461,6 +494,7 @@ pub(crate) fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                     }
                     if !tekan(j, aksi["tombol"].as_str().unwrap_or(""))? {
                         println!("Dibatalkan.");
+                        sesi.laporan = "GAGAL: dibatalkan pengguna".into();
                         return Ok(true);
                     }
                 }
@@ -511,7 +545,14 @@ pub(crate) fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
             mulai_aksi.elapsed().as_millis()
         ));
         match hasil {
-            Ok(true) => return Ok(()),
+            Ok(true) => {
+                // Aksi yang langsung mengakhiri tugas (menulis Word, menutup, menata) juga
+                // harus melapor. Tanpa laporan, mode "tujuan" menganggapnya gagal lalu mengulang.
+                if sesi.laporan.is_empty() {
+                    sesi.laporan = format!("selesai: {}", aksi["aksi"].as_str().unwrap_or(""));
+                }
+                return Ok(());
+            }
             // Perintah cepat yang berhasil langsung selesai, tanpa memanggil model.
             Ok(false) if lewat_kode => {
                 println!("Selesai.");
@@ -585,13 +626,28 @@ fn aksi_word(
     match aksi["aksi"].as_str() {
         Some("tombol_word") => tombol_word(auto, aksi["nama"].as_str().unwrap_or(""))?,
         Some("simpan_word") => {
-            let jalur = simpan_word(
+            let semua = aksi["semua"].as_bool().unwrap_or(false) || minta_semua(tugas);
+            // Kalau gagal, berhenti di sini. Menyimpan manual lewat klik mudah menghasilkan
+            // file ganda atau folder yang salah.
+            let pesan = match simpan_word(
                 aksi["folder"].as_str().unwrap_or(""),
                 aksi["nama"].as_str().unwrap_or(""),
-            )?;
-            println!("Disimpan: {jalur}");
+                semua,
+            ) {
+                Ok(jalur) => format!("Disimpan:\n{jalur}"),
+                Err(e) => {
+                    catat(&format!("GAGAL: {e}"));
+                    format!("Gagal menyimpan: {e}")
+                }
+            };
+            println!("{pesan}");
+            sesi.laporan = if pesan.starts_with("Gagal") {
+                format!("GAGAL: {pesan}")
+            } else {
+                pesan.clone()
+            };
             sesi.obrolan
-                .push(format!("Pengguna: {tugas}\nAxon: disimpan di {jalur}"));
+                .push(format!("Pengguna: {tugas}\nAxon: {pesan}"));
         }
         Some("atur_word") => {
             jalankan_word(SKRIP_ATUR, aksi)?;
@@ -662,4 +718,18 @@ fn aplikasi_disebut(tugas: &str) -> Vec<String> {
     .filter(|a| kata.contains(a))
     .map(String::from)
     .collect()
+}
+
+// "simpan kedua file itu" atau "simpan semuanya". "file yang kedua" berarti satu saja.
+fn minta_semua(tugas: &str) -> bool {
+    let kecil = tugas.to_lowercase();
+    let kata: Vec<&str> = kecil.split(|c: char| !c.is_alphanumeric()).collect();
+    kata.iter().enumerate().any(|(i, k)| {
+        k.starts_with("semua")
+            || k.starts_with("kedua")
+                && !matches!(
+                    i.checked_sub(1).map(|j| kata[j]),
+                    Some("yang" | "file" | "dokumen" | "word")
+                )
+    })
 }

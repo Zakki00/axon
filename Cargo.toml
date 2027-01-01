@@ -2,9 +2,11 @@
 name = "axon"
 version = "0.1.0"
 edition = "2021"
+default-run = "axon"
 description = "Asisten desktop Windows untuk menjalankan tugas melalui bahasa alami."
 
 [dependencies]
+eframe = { version = "=0.31.1", default-features = false, features = ["glow", "default_fonts"] }
 reqwest = { version = "0.12", features = ["blocking", "json"] }
 serde_json = "1"
 uiautomation = "=0.25.1"

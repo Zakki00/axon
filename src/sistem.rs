@@ -89,13 +89,25 @@ unsafe extern "system" {
 }
 
 // Esc ditekan di mana saja: program langsung berhenti.
+// true kalau Axon dijalankan oleh bilah (panel), bukan dari terminal.
+pub(crate) fn mode_panel() -> bool {
+    std::env::var_os("AXON_PANEL").is_some()
+}
+
 pub(crate) fn pantau_esc() {
-    thread::spawn(|| loop {
-        if unsafe { GetAsyncKeyState(0x1B) } < 0 {
-            println!("\nDihentikan dengan Esc.");
-            process::exit(0);
+    thread::spawn(|| {
+        // Esc yang masih tertekan dari tugas sebelumnya tidak dihitung, supaya Axon yang baru
+        // dinyalakan ulang tidak langsung mati lagi.
+        while unsafe { GetAsyncKeyState(0x1B) } < 0 {
+            thread::sleep(Duration::from_millis(30));
         }
-        thread::sleep(Duration::from_millis(30));
+        loop {
+            if unsafe { GetAsyncKeyState(0x1B) } < 0 {
+                println!("\nDihentikan dengan Esc.");
+                process::exit(0);
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
     });
 }
 

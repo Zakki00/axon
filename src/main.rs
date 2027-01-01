@@ -7,6 +7,7 @@ mod jendela;
 mod kursor;
 mod layanan;
 mod layar;
+mod luncur;
 mod mata;
 mod model;
 mod notepad;
@@ -22,6 +23,10 @@ use crate::{agen::*, jendela::*, sistem::*};
 type Hasil<T> = Result<T, Box<dyn Error>>;
 
 fn main() -> Hasil<()> {
+    // `axon` membuka bilah. `axon terminal` memakai mode terminal seperti sebelumnya.
+    if !mode_panel() && std::env::args().nth(1).as_deref() != Some("terminal") {
+        return luncur::jalankan();
+    }
     unsafe { SetProcessDPIAware() };
     pantau_esc();
     kursor::mulai();
@@ -40,7 +45,11 @@ fn main() -> Hasil<()> {
             tugas => {
                 catat(&format!("TUGAS: {tugas}"));
                 // "jawab soal <nama chat>" dikerjakan langsung tanpa bertanya ke model.
-                let hwnd_terminal = unsafe { GetForegroundWindow() };
+                // Di mode panel, bilah itulah "terminal"-nya.
+                let hwnd_terminal = std::env::var("AXON_PANEL")
+                    .ok()
+                    .and_then(|h| h.parse().ok())
+                    .unwrap_or_else(|| unsafe { GetForegroundWindow() });
                 sesi.terminal = hwnd_terminal;
                 sesi.atur_sendiri = false;
                 sesi.membuka = false;

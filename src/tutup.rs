@@ -85,6 +85,7 @@ pub(crate) fn tangani_simpan(
         if let Some(batal) = tombol.iter().find(|t| label(t) == "cancel") {
             batal.get_pattern::<UIInvokePattern>()?.invoke()?;
             thread::sleep(Duration::from_millis(500));
+            bawa_ke_depan(jendela);
             jendela.get_pattern::<UIWindowPattern>()?.close()?;
             let Some(baru) = tunggu_dialog(auto, jendela, hwnd)? else {
                 return Ok(true);
@@ -92,13 +93,14 @@ pub(crate) fn tangani_simpan(
             tombol = baru;
         }
     }
-    // Selama popup terbuka, jendela tidak bisa ditata. Kalau Axon harus bertanya:
-    // batalkan popup, sandingkan aplikasi dan terminal, lalu minta tutup lagi.
-    if ada_dont_save(&tombol) && dari_aturan(aturan, judul).is_none() {
+    // Ada popup simpan: aturan global berlaku. Selama popup terbuka, jendela tidak bisa
+    // ditata, jadi batalkan popup, sandingkan aplikasi dan terminal, lalu minta tutup lagi.
+    if ada_dont_save(&tombol) {
         if let Some(batal) = tombol.iter().find(|t| label(t) == "cancel") {
             batal.get_pattern::<UIInvokePattern>()?.invoke()?;
             thread::sleep(Duration::from_millis(500));
             sandingkan(terminal, jendela);
+            bawa_ke_depan(jendela);
             jendela.get_pattern::<UIWindowPattern>()?.close()?;
             let Some(baru) = tunggu_dialog(auto, jendela, hwnd)? else {
                 return Ok(true);
@@ -270,9 +272,17 @@ fn tombol_dialog(auto: &UIAutomation, jendela: &UIElement) -> Vec<UIElement> {
     tombol
 }
 
-// Aplikasi yang butuh perhatian di kiri, terminal di kanan. Gagal menata tidak membatalkan tugas.
+// Aturan global (Snap Layout nomor 5): aplikasi di kiri (besar), terminal di kanan (kecil).
 fn sandingkan(terminal: &UIElement, jendela: &UIElement) {
-    if let Err(e) = posisikan(jendela, "kiri").and_then(|_| posisikan(terminal, "kanan")) {
+    if mode_panel() {
+        bawa_ke_depan(jendela);
+        return;
+    }
+    let hasil = tata_letak("2kiri_lebar").and_then(|(nomor, _)| {
+        snap(jendela, nomor, 1)?;
+        snap(terminal, nomor, 2)
+    });
+    if let Err(e) = hasil {
         println!("Layar tidak diatur: {e}");
     }
 }
@@ -285,24 +295,41 @@ pub(crate) fn label(tombol: &UIElement) -> String {
         .replace('\u{2019}', "'")
 }
 
-// Kalau pengguna sejak awal bilang "tanpa menyimpan", dialog simpan dijawab tanpa bertanya lagi.
-// Kalimat yang memuat pengecualian tetap ditanyakan. Ditentukan dari ketikan pengguna, bukan model.
+// Kalau pengguna sejak awal bilang "tanpa menyimpan" atau "jangan di save", dialog simpan
+// dijawab tanpa bertanya lagi. Aplikasi yang dikecualikan tidak ditutup, jadi "kecuali" tidak
+// berpengaruh di sini. Ditentukan dari ketikan pengguna, bukan model.
 pub(crate) fn aturan_dari_tugas(tugas: &str) -> Value {
     let kecil = tugas.to_lowercase();
     let kata: Vec<&str> = kecil
         .split(|c: char| !c.is_alphanumeric())
         .filter(|k| !k.is_empty())
         .collect();
-    let buang = kata.windows(2).any(|k| {
-        matches!(k[0], "tanpa" | "usah" | "perlu")
-            && matches!(
-                k[1],
-                "menyimpan" | "simpan" | "disimpan" | "nyimpan" | "save"
-            )
+    let simpan = |k: &str| {
+        let dasar = k.strip_suffix("nya").unwrap_or(k);
+        matches!(
+            dasar,
+            "simpan" | "menyimpan" | "disimpan" | "nyimpan" | "save" | "disave"
+        )
+    };
+    let sangkal = |k: &str| {
+        matches!(
+            k,
+            "tanpa" | "jangan" | "jgn" | "jagna" | "gak" | "ga" | "nggak" | "enggak" | "tidak"
+        )
+    };
+    let buang = (0..kata.len()).any(|i| {
+        sangkal(kata[i])
+            && kata[i + 1..]
+                .iter()
+                .find(|k| !matches!(**k, "usah" | "perlu" | "di"))
+                .is_some_and(|k| simpan(k))
     });
-    let bersyarat = kata
-        .iter()
-        .any(|k| matches!(*k, "kecuali" | "tapi" | "tetapi" | "jangan"));
+    // Ada syarat lain: "tapi ...", "simpan word", atau "jangan tutup".
+    let bersyarat = kata.iter().any(|k| matches!(*k, "tapi" | "tetapi"))
+        || kata.windows(2).any(|k| {
+            (simpan(k[0]) && matches!(k[1], "word" | "excel" | "paint" | "notepad"))
+                || (sangkal(k[0]) && matches!(k[1], "tutup" | "ditutup" | "menutup"))
+        });
     if buang && !bersyarat {
         serde_json::json!({ "lainnya": "t" })
     } else {
@@ -379,6 +406,8 @@ pub(crate) fn tutup_semua(
     // Jawaban bebas berlaku untuk jendela berikutnya.
     let mut tersisa = Vec::new();
     for (judul, j) in target {
+        // Popup simpan Word baru terbaca kalau jendelanya di depan.
+        bawa_ke_depan(&j);
         match j.get_pattern::<UIWindowPattern>().and_then(|p| p.close()) {
             Ok(()) => {
                 if !tangani_simpan(auto, terminal, &j, &judul, &mut aturan)? {

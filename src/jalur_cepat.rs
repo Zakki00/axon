@@ -18,6 +18,11 @@ pub(crate) fn jalur_cepat(tugas: &str) -> Option<Value> {
     }
     let kalimat = kata.join(" ");
 
+    // "buka kalkulator buka notepad, word dan excel": beberapa aplikasi sekaligus.
+    if let Some(app) = daftar_buka(&kalimat) {
+        return Some(json!({ "aksi": "buka_banyak", "app": app }));
+    }
+
     // "buka [project|folder] X di vscode"
     if let Some(sisa) = kalimat
         .strip_prefix("buka ")
@@ -159,6 +164,83 @@ pub(crate) fn jalur_cepat(tugas: &str) -> Option<Value> {
         }
         _ => None,
     }
+}
+
+// Hanya kalau SEMUA sebutan dikenali dan jumlahnya minimal dua. Selain itu serahkan ke model.
+fn daftar_buka(kalimat: &str) -> Option<Vec<&'static str>> {
+    let rapi = kalimat.replace(',', " dan ");
+    let mut kata = rapi.split_whitespace();
+    if !matches!(kata.next(), Some("buka" | "buak" | "bua")) {
+        return None;
+    }
+    let mut hasil: Vec<&'static str> = Vec::new();
+    let mut sebutan: Vec<&str> = Vec::new();
+    // Kata kosong di ujung menutup sebutan terakhir.
+    for k in kata.chain(["dan"]) {
+        if !matches!(
+            k,
+            "buka" | "buak" | "bua" | "dan" | "lalu" | "terus" | "juga"
+        ) {
+            sebutan.push(k);
+            continue;
+        }
+        if sebutan.is_empty() {
+            continue;
+        }
+        let app = kenali_aplikasi(&sebutan.join(" "))?;
+        if !hasil.contains(&app) {
+            hasil.push(app);
+        }
+        sebutan.clear();
+    }
+    (hasil.len() >= 2).then_some(hasil)
+}
+
+fn kenali_aplikasi(sebutan: &str) -> Option<&'static str> {
+    let mut nama = sebutan;
+    for akhir in [" desktop", " dekstop", " dekstup"] {
+        nama = nama.strip_suffix(akhir).unwrap_or(nama);
+    }
+    let nama = nama.replace(' ', "");
+    const DAFTAR: [&str; 8] = [
+        "kalkulator",
+        "notepad",
+        "word",
+        "excel",
+        "paint",
+        "powerpoint",
+        "explorer",
+        "chrome",
+    ];
+    if matches!(nama.as_str(), "chatgpt" | "chatgtp") {
+        return Some("ChatGPT");
+    }
+    // Salah ketik hanya dimaklumi pada nama yang panjang, supaya tidak salah tebak.
+    DAFTAR.into_iter().find(|app| {
+        let batas = match app.len() {
+            0..=6 => 0,
+            7 => 1,
+            _ => 2,
+        };
+        jarak(&nama, app) <= batas
+    })
+}
+
+// Jarak Levenshtein: banyaknya huruf yang harus diubah, ditambah, atau dibuang.
+fn jarak(a: &str, b: &str) -> usize {
+    let mut baris: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.bytes().enumerate() {
+        let mut serong = baris[0];
+        baris[0] = i + 1;
+        for (j, y) in b.bytes().enumerate() {
+            let baru = (serong + usize::from(x != y))
+                .min(baris[j] + 1)
+                .min(baris[j + 1] + 1);
+            serong = baris[j + 1];
+            baris[j + 1] = baru;
+        }
+    }
+    baris[b.len()]
 }
 
 // Split dengan nomor, atau membalik susunan terakhir, tanpa model.

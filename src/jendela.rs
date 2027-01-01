@@ -191,7 +191,7 @@ pub(crate) fn jendela_untuk(
 pub(crate) fn snap(jendela: &UIElement, tata_letak: u8, kotak: usize) -> Hasil<()> {
     let pola: UIWindowPattern = jendela.get_pattern()?;
     pola.set_window_visual_state(WindowVisualState::Normal)?;
-    jendela.set_focus()?;
+    bawa_ke_depan(jendela);
     thread::sleep(Duration::from_millis(500));
 
     // Tombol hanya dikirim kalau jendela yang dimaksud memang di depan.
@@ -208,6 +208,32 @@ pub(crate) fn snap(jendela: &UIElement, tata_letak: u8, kotak: usize) -> Hasil<(
     papan.send_keys(&kotak.to_string())?;
     thread::sleep(Duration::from_millis(900));
     Ok(())
+}
+
+// Windows sering menolak permintaan fokus biasa. Kalau ditolak, jendela diperkecil lalu
+// dipulihkan, sehingga naik ke depan. Gagal tidak membatalkan tugas.
+pub(crate) fn bawa_ke_depan(jendela: &UIElement) {
+    let Ok(hwnd) = jendela.get_native_window_handle() else {
+        return;
+    };
+    let hwnd: isize = hwnd.into();
+    let di_depan = || unsafe { GetForegroundWindow() } == hwnd;
+    if di_depan() {
+        return;
+    }
+    let _ = jendela.set_focus();
+    thread::sleep(Duration::from_millis(200));
+    if di_depan() {
+        return;
+    }
+    if let Ok(pola) = jendela.get_pattern::<UIWindowPattern>() {
+        let asal = pola.get_window_visual_state();
+        let _ = pola.set_window_visual_state(WindowVisualState::Minimized);
+        thread::sleep(Duration::from_millis(300));
+        let _ = pola.set_window_visual_state(asal.unwrap_or(WindowVisualState::Normal));
+        thread::sleep(Duration::from_millis(300));
+        let _ = jendela.set_focus();
+    }
 }
 
 // Nomor Snap Layout dan jumlah jendela tiap bentuk. Nomornya bisa berbeda di tiap layar,
@@ -291,6 +317,8 @@ pub(crate) fn atur_jendela(
         "maximize" => pola.set_window_visual_state(WindowVisualState::Maximized)?,
         "normal" => pola.set_window_visual_state(WindowVisualState::Normal)?,
         "tutup" => {
+            // Popup simpan Word baru terbaca kalau jendelanya di depan.
+            bawa_ke_depan(&jendela);
             pola.close()?;
             if !tangani_simpan(auto, terminal, &jendela, app, &mut aturan)? {
                 return Err(format!("{app} masih terbuka, belum tertutup.").into());
@@ -381,6 +409,13 @@ pub(crate) fn rapikan_layar(
     }
     let terminal = auto.element_from_handle(Handle::from(hwnd_terminal))?;
     let app = auto.element_from_handle(Handle::from(hwnd_app))?;
+    // Bilah sudah memesan ruangnya sendiri, jadi aplikasi cukup dibesarkan.
+    if mode_panel() {
+        if let Ok(pola) = app.get_pattern::<UIWindowPattern>() {
+            let _ = pola.set_window_visual_state(WindowVisualState::Maximized);
+        }
+        return Ok(());
+    }
     let layar = unsafe { GetSystemMetrics(0) };
     let nomor = tata_letak("2kiri_lebar")?.0;
     for (jendela, kotak) in [(&app, 1), (&terminal, 2)] {

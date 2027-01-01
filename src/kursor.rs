@@ -1,7 +1,9 @@
 //! Kursor ungu milik Axon: jendela tembus klik di atas semua jendela lain.
 #![allow(dead_code)] // tidak semua program memakai semua fungsinya
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicI32, AtomicIsize, AtomicU32, AtomicU8, Ordering::SeqCst};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU8, Ordering::SeqCst,
+};
 use std::{ptr, thread, time::Duration};
 
 const UKURAN: i32 = 72;
@@ -19,6 +21,15 @@ static X: AtomicI32 = AtomicI32::new(200);
 static Y: AtomicI32 = AtomicI32::new(200);
 static MODE: AtomicU8 = AtomicU8::new(DIAM);
 static BINGKAI: AtomicU32 = AtomicU32::new(0);
+// Mode panel: kursor mengecil dan berdiam di "rumahnya" pada bilah.
+static KECIL: AtomicBool = AtomicBool::new(false);
+const SKALA_KECIL: f32 = 0.55;
+
+fn rumah() -> Option<(i32, i32)> {
+    let isi = std::env::var("AXON_RUMAH").ok()?;
+    let (x, y) = isi.split_once(',')?;
+    Some((x.parse().ok()?, y.parse().ok()?))
+}
 
 #[repr(C)]
 struct Pasangan {
@@ -130,12 +141,15 @@ fn jarak_tepi(x: f32, y: f32) -> f32 {
 }
 
 // Warna satu piksel panah (ARGB, sudah dikalikan alfa), dihaluskan 16 sampel.
-fn piksel(px: i32, py: i32) -> u32 {
+fn piksel(px: i32, py: i32, skala: f32) -> u32 {
     let (mut a, mut r, mut g, mut b) = (0u32, 0u32, 0u32, 0u32);
     let (lx, ly) = BENTUK[2];
     for i in 0..16 {
         let x = px as f32 + (i % 4) as f32 / 4.0 + 0.125;
         let y = py as f32 + (i / 4) as f32 / 4.0 + 0.125;
+        // Mengecilkan panah terhadap ujungnya, supaya ujungnya tetap di titik yang sama.
+        let x = AWAL.0 + (x - AWAL.0) / skala;
+        let y = AWAL.1 + (y - AWAL.1) / skala;
         let warna = if jarak_tepi(x, y) <= 1.6 {
             Some((255, 255, 255)) // garis tepi putih
         } else if di_dalam(x, y) {
@@ -167,7 +181,7 @@ fn di_belakang(atas: u32, alfa: f32) -> u32 {
     tambah(24, 255.0) << 24 | tambah(16, 139.0) << 16 | tambah(8, 92.0) << 8 | tambah(0, 246.0)
 }
 
-// Kekuatan efek di satu titik: gelombang klik atau titik berputar.
+// Kekuatan efek di satu titik: gelombang klik atau cincin berputar.
 fn efek(x: f32, y: f32, mode: u8, bingkai: u32) -> f32 {
     let (dx, dy) = (x - AWAL.0, y - AWAL.1);
     let jarak = (dx * dx + dy * dy).sqrt();
@@ -177,15 +191,15 @@ fn efek(x: f32, y: f32, mode: u8, bingkai: u32) -> f32 {
             let cincin = (2.5 - (jarak - (4.0 + 17.0 * t)).abs()).clamp(0.0, 1.0);
             cincin * (1.0 - t)
         }
-        PIKIR => (0..8)
-            .map(|i| {
-                let sudut = i as f32 * 0.785 + bingkai as f32 * 0.18;
-                let (tx, ty) = (16.0 * sudut.cos(), 16.0 * sudut.sin());
-                let d = ((dx - tx).powi(2) + (dy - ty).powi(2)).sqrt();
-                let besar = 1.0 + i as f32 * 0.25;
-                (besar + 0.5 - d).clamp(0.0, 1.0) * (0.25 + i as f32 * 0.1)
-            })
-            .fold(0.0, f32::max),
+        // Cincin cahaya berekor yang berputar, dengan pendar lembut yang berdenyut.
+        PIKIR => {
+            let putaran = std::f32::consts::TAU;
+            let ekor = (dy.atan2(dx) / putaran - bingkai as f32 * 0.025).rem_euclid(1.0);
+            let cincin = (2.4 - (jarak - 17.0).abs()).clamp(0.0, 1.0) * ekor.powi(2);
+            let denyut = 0.5 + 0.5 * (bingkai as f32 * 0.15).sin();
+            let pendar = (1.0 - jarak / 22.0).clamp(0.0, 1.0) * (0.2 + 0.35 * denyut);
+            cincin.max(pendar)
+        }
         _ => 0.0,
     }
 }
@@ -234,7 +248,10 @@ pub fn mulai() {
         }
         // Panah digambar sekali; efeknya ditambahkan tiap bingkai.
         let panah: Vec<u32> = (0..UKURAN * UKURAN)
-            .map(|i| piksel(i % UKURAN, i / UKURAN))
+            .map(|i| piksel(i % UKURAN, i / UKURAN, 1.0))
+            .collect();
+        let panah_kecil: Vec<u32> = (0..UKURAN * UKURAN)
+            .map(|i| piksel(i % UKURAN, i / UKURAN, SKALA_KECIL))
             .collect();
         SelectObject(dc, bitmap);
         let ukuran = Pasangan {
@@ -253,7 +270,16 @@ pub fn mulai() {
             let bingkai = BINGKAI.fetch_add(1, SeqCst);
             for i in 0..UKURAN * UKURAN {
                 let (x, y) = ((i % UKURAN) as f32 + 0.5, (i / UKURAN) as f32 + 0.5);
-                let warna = di_belakang(panah[i as usize], efek(x, y, mode, bingkai));
+                let kecil = KECIL.load(SeqCst);
+                let dasar = if kecil { &panah_kecil } else { &panah };
+                let warna = di_belakang(
+                    dasar[i as usize],
+                    if kecil && mode == PIKIR {
+                        0.0
+                    } else {
+                        efek(x, y, mode, bingkai)
+                    },
+                );
                 *bit.add(i as usize) = warna;
             }
             UpdateLayeredWindow(hwnd, 0, ptr::null(), &ukuran, dc, &nol, 0, &campur, 2);
@@ -261,11 +287,21 @@ pub fn mulai() {
         gambar();
         SetTimer(hwnd, 1, 33, ptr::null());
         JENDELA.store(hwnd, SeqCst);
+        if let Some((x, y)) = rumah() {
+            X.store(x, SeqCst);
+            Y.store(y, SeqCst);
+            KECIL.store(true, SeqCst);
+            taruh(x, y);
+        }
 
         let mut pesan = [0u64; 8];
         while GetMessageW(&mut pesan, 0, 0, 0) > 0 {
             if pesan[1] as u32 == 0x113 {
                 gambar(); // WM_TIMER: bingkai animasi berikutnya
+                if KECIL.load(SeqCst) {
+                    // Bilah juga selalu di atas, jadi kursor di rumah dinaikkan terus.
+                    SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x1 | 0x2 | 0x10);
+                }
             }
             DispatchMessageW(&pesan);
         }
@@ -285,7 +321,7 @@ fn atur_mode(mode: u8) {
     MODE.store(mode, SeqCst);
 }
 
-/// Titik berputar selagi menunggu jawaban model.
+/// Cincin cahaya selagi menunggu jawaban model.
 pub fn pikir() {
     atur_mode(PIKIR);
     taruh(X.load(SeqCst), Y.load(SeqCst));
@@ -298,6 +334,7 @@ pub fn klik() {
 
 /// Meluncur halus ke titik tujuan.
 pub fn gerak(tujuan_x: i32, tujuan_y: i32) {
+    KECIL.store(false, SeqCst); // keluar rumah: ukuran biasa
     atur_mode(DIAM);
     let (awal_x, awal_y) = (X.load(SeqCst), Y.load(SeqCst));
     for i in 1..=12 {
@@ -314,6 +351,12 @@ pub fn gerak(tujuan_x: i32, tujuan_y: i32) {
 }
 
 pub fn sembunyikan() {
+    // Di mode panel kursor tidak disembunyikan, melainkan pulang.
+    if let Some((x, y)) = rumah() {
+        gerak(x, y);
+        KECIL.store(true, SeqCst);
+        return;
+    }
     let hwnd = JENDELA.load(SeqCst);
     if hwnd != 0 {
         unsafe { ShowWindow(hwnd, 0) };

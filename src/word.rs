@@ -153,23 +153,30 @@ while (($atas = [JendelaWord]::FindWindowEx([IntPtr]::Zero, $atas, 'OpusApp', [N
     if ($w -and $w.Document.Content.Text.Trim().Length -gt 0) { $isi += $w.Document }
 }
 # Dokumen kosong tidak pernah disimpan; yang belum pernah disimpan didahulukan.
-$doc = @($isi | Where-Object { -not $_.Path }) + @($isi) | Select-Object -First 1
-if (-not $doc) { throw 'Tidak ada dokumen Word yang berisi teks.' }
-$nama = [string]$d.nama -replace '\.docx$', ''
-if (-not $nama) { $nama = $doc.Paragraphs.Item(1).Range.Text }
-$nama = ($nama -replace '[\\/:*?"<>|\x00-\x1f]', ' ').Trim().TrimEnd('.')
-if ($nama.Length -gt 60) { $nama = $nama.Substring(0, 60).Trim() }
-if (-not $nama) { $nama = 'Dokumen Axon' }
-$jalur = Join-Path $d.folder "$nama.docx"
-$i = 2
-while (Test-Path -LiteralPath $jalur) { $jalur = Join-Path $d.folder "$nama ($i).docx"; $i++ }
-$doc.SaveAs2([string]$jalur, 16)
-Write-Output $jalur
+$urut = @($isi | Where-Object { -not $_.Path }) + @($isi | Where-Object { $_.Path })
+if (-not $urut.Count) { throw 'Tidak ada dokumen Word yang berisi teks.' }
+if (-not $d.semua) { $urut = @($urut[0]) }
+foreach ($doc in $urut) {
+    $nama = ''
+    if (-not $d.semua) { $nama = [string]$d.nama -replace '\.docx$', '' }
+    if (-not $nama) { $nama = $doc.Paragraphs.Item(1).Range.Text }
+    $nama = ($nama -replace '[\\/:*?"<>|\x00-\x1f]', ' ').Trim().TrimEnd('.')
+    if ($nama.Length -gt 60) { $nama = $nama.Substring(0, 60).Trim() }
+    if (-not $nama) { $nama = 'Dokumen Axon' }
+    $jalur = Join-Path $d.folder "$nama.docx"
+    $i = 2
+    while (Test-Path -LiteralPath $jalur) { $jalur = Join-Path $d.folder "$nama ($i).docx"; $i++ }
+    # Word lewat COM meminta argumen SaveAs2 dikirim sebagai referensi.
+    $tujuan = [string]$jalur
+    $format = 16
+    $doc.SaveAs2([ref]$tujuan, [ref]$format)
+    Write-Output $jalur
+}
 "#;
 
-pub(crate) fn simpan_word(folder: &str, nama: &str) -> Hasil<String> {
+pub(crate) fn simpan_word(folder: &str, nama: &str, semua: bool) -> Hasil<String> {
     let tujuan = berkas::folder_tujuan(folder)?;
-    let data = json!({ "folder": tujuan.to_string_lossy(), "nama": nama });
+    let data = json!({ "folder": tujuan.to_string_lossy(), "nama": nama, "semua": semua });
     let hasil = Command::new("powershell")
         .args(["-NoProfile", "-Command", SKRIP_SIMPAN])
         .env("AXON_DATA", data.to_string())
