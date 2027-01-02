@@ -174,19 +174,30 @@ fn ya_tidak(ucapan: &str) -> Option<&'static str> {
     }
 }
 
-// Hanya ucapan pendek yang jelas, supaya obrolan di sekitar tidak menghentikan tugas.
+// Ucapan yang isinya hanya permintaan berhenti, boleh dengan kata pelengkap. Kalimat perintah
+// yang kebetulan memuat "berhenti" tidak dihitung.
 fn minta_berhenti(ucapan: &str) -> bool {
+    const BERHENTI: [&str; 7] = [
+        "berhenti", "stop", "setop", "batal", "batalkan", "hentikan", "cukup",
+    ];
+    const PELENGKAP: [&str; 20] = [
+        "axon", "tolong", "dulu", "dong", "ya", "deh", "aja", "saja", "sudah", "udah", "oke", "ok",
+        "hei", "eh", "itu", "nya", "kerja", "bekerja", "bicara", "sekarang",
+    ];
     let teks = ucapan.to_lowercase();
-    let mut kata = teks
+    let kata: Vec<&str> = teks
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|k| !k.is_empty() && !matches!(*k, "axon" | "tolong" | "dulu"));
-    matches!(
-        (kata.next(), kata.next()),
-        (
-            Some("berhenti" | "stop" | "setop" | "batal" | "batalkan"),
-            None
-        )
-    )
+        .filter(|k| !k.is_empty() && !PELENGKAP.contains(k))
+        .collect();
+    !kata.is_empty() && kata.iter().all(|k| BERHENTI.contains(k))
+}
+
+// Selagi bekerja, "bukan, buka Word" atau "Axon, buka Word" mengganti tugas yang berjalan.
+fn perintah_pengganti(ucapan: &str) -> Option<&str> {
+    let (awal, sisa) = ucapan.trim().split_once([' ', ','])?;
+    let awal = awal.trim_end_matches([',', '.', '!']).to_lowercase();
+    let sisa = sisa.trim_start_matches([' ', ',']).trim();
+    (matches!(awal.as_str(), "bukan" | "ganti" | "axon") && !sisa.is_empty()).then_some(sisa)
 }
 
 #[derive(Default)]
@@ -200,6 +211,8 @@ struct Panel {
     ketikan: String,
     status: String,
     tanya: Option<String>,
+    // Perintah pengganti, dikirim begitu Axon siap lagi.
+    menunggu: Option<String>,
     bekerja: bool,
     // Sudah pernah sampai ke "> ". Kalau belum, Axon tidak dinyalakan ulang terus-menerus.
     siap: bool,
@@ -277,6 +290,9 @@ impl Panel {
             self.siap = true;
             self.bekerja = false;
             self.tanya = None;
+            if let Some(teks) = self.menunggu.take() {
+                self.kirim(&teks);
+            }
         } else if pertanyaan(&sisa) {
             self.sisa.clear();
             self.catat(sisa.trim().to_string());
@@ -356,9 +372,21 @@ impl Panel {
                     // Hanya ke riwayat, supaya status tidak tertimpa.
                     self.riwayat
                         .push(format!("Transkripsi {:.1} dtk", lama.as_secs_f32()));
-                    if self.bekerja && minta_berhenti(&teks) {
-                        let ctx = self.ctx.clone();
+                    let ctx = self.ctx.clone();
+                    if minta_berhenti(&teks) {
+                        self.menunggu = None;
+                        // Saat menganggur, cukup diam; jangan dikirim sebagai perintah.
+                        if self.bekerja {
+                            self.berhenti(&ctx);
+                        } else {
+                            self.diam();
+                        }
+                    } else if let Some(baru) =
+                        perintah_pengganti(&teks).filter(|_| self.bekerja && self.tanya.is_none())
+                    {
+                        let baru = baru.to_string();
                         self.berhenti(&ctx);
+                        self.menunggu = Some(baru);
                     } else {
                         self.ucapan(&teks);
                     }
@@ -1102,4 +1130,30 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(JUDUL, pilihan, Box::new(|_| Ok(Box::new(Panel::default()))))
+}
+
+#[cfg(test)]
+mod uji_sela {
+    use super::*;
+
+    #[test]
+    fn kalimat_berhenti_dikenali() {
+        for t in [
+            "Berhenti.",
+            "stop dong",
+            "Axon, sudah cukup",
+            "udah berhenti aja",
+        ] {
+            assert!(minta_berhenti(t), "{t}");
+        }
+        for t in ["jangan berhenti", "buka video lalu berhenti", "sudah"] {
+            assert!(!minta_berhenti(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn perintah_pengganti_diambil() {
+        assert_eq!(perintah_pengganti("Bukan, buka Word"), Some("buka Word"));
+        assert_eq!(perintah_pengganti("buka Word"), None);
+    }
 }
