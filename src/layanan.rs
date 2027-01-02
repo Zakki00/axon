@@ -1,8 +1,8 @@
 //! Chrome dan layanan di browser.
 
-use crate::Hasil;
+use crate::{pilihan::tanya_pilihan, Hasil};
 use serde_json::Value;
-use std::{env, io, io::Write, process::Command, thread, time::Duration};
+use std::{env, process::Command, thread, time::Duration};
 
 // Membuka Chrome di profil yang dipilih. Daftar akun tidak dikirim ke model.
 pub(crate) fn cari_di_chrome(kata: &str, akun: &str, diingat: &mut Option<String>) -> Hasil<()> {
@@ -38,15 +38,8 @@ pub(crate) fn cari_di_chrome(kata: &str, akun: &str, diingat: &mut Option<String
         for (i, (_, label)) in profil.iter().enumerate() {
             println!("{}. {label}", i + 1);
         }
-        print!("Pakai akun nomor berapa? ");
-        io::stdout().flush()?;
-        let mut jawab = String::new();
-        io::stdin().read_line(&mut jawab)?;
-        let nomor: usize = jawab.trim().parse()?;
-        nomor
-            .checked_sub(1)
-            .filter(|&i| i < profil.len())
-            .ok_or("Nomor akun tidak ada.")?
+        let label: Vec<String> = profil.iter().map(|(_, l)| l.clone()).collect();
+        tanya_pilihan("Pakai akun nomor berapa?", &label)?
     };
 
     *diingat = Some(profil[pilihan].0.clone());

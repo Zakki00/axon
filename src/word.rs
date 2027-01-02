@@ -3,7 +3,7 @@
 use crate::berkas;
 use crate::{agen::*, jendela::*, sistem::*, Hasil};
 use serde_json::{json, Value};
-use std::{env, io, io::Write, process::Command, thread, time::Duration};
+use std::{env, process::Command, thread, time::Duration};
 use uiautomation::patterns::{
     UIExpandCollapsePattern, UIInvokePattern, UISelectionItemPattern, UITogglePattern,
 };
@@ -246,15 +246,14 @@ pub(crate) fn cari_gambar(nama: &str) -> Hasil<String> {
             for (i, jalur) in cocok.iter().take(15).enumerate() {
                 println!("{}. {jalur}", i + 1);
             }
-            print!("Pakai gambar nomor berapa? ");
-            io::stdout().flush()?;
-            let mut jawab = String::new();
-            io::stdin().read_line(&mut jawab)?;
-            let nomor: usize = jawab.trim().parse()?;
-            nomor
-                .checked_sub(1)
-                .and_then(|i| cocok.get(i).cloned())
-                .ok_or_else(|| "Nomor tidak ada.".into())
+            // Hanya nama berkas yang diberikan ke pemahaman pilihan, bukan jalur lengkap.
+            let label: Vec<String> = cocok
+                .iter()
+                .take(15)
+                .map(|j| j.rsplit('\\').next().unwrap_or(j).to_string())
+                .collect();
+            let i = crate::pilihan::tanya_pilihan("Pakai gambar nomor berapa?", &label)?;
+            Ok(cocok.swap_remove(i))
         }
     }
 }

@@ -13,6 +13,7 @@ mod model;
 mod notepad;
 mod office;
 mod petunjuk;
+mod pilihan;
 mod rencana;
 mod sistem;
 mod soal;
