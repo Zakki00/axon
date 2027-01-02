@@ -15,6 +15,7 @@ mod petunjuk;
 mod rencana;
 mod sistem;
 mod soal;
+mod terminal;
 mod tutup;
 mod word;
 

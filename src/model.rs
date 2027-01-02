@@ -18,6 +18,16 @@ fn klien() -> Hasil<&'static Client> {
 }
 
 pub(crate) fn tanya_model(petunjuk: &str, isi_pesan: &str, gambar: Option<&str>) -> Hasil<Value> {
+    tanya_model_riwayat(petunjuk, &[], isi_pesan, gambar)
+}
+
+// Sama, ditambah giliran sebelumnya (pasangan pesan pengguna dan jawaban model).
+pub(crate) fn tanya_model_riwayat(
+    petunjuk: &str,
+    lalu: &[Value],
+    isi_pesan: &str,
+    gambar: Option<&str>,
+) -> Hasil<Value> {
     // Tanpa gambar, pesan tetap teks biasa supaya model teks masih bisa dipakai.
     let isi_pengguna = match gambar {
         Some(url) => json!([
@@ -30,6 +40,10 @@ pub(crate) fn tanya_model(petunjuk: &str, isi_pesan: &str, gambar: Option<&str>)
     let alamat = env::var("AXON_BASE_URL").unwrap_or("http://localhost:20128/v1".into());
     let model = env::var("AXON_MODEL").unwrap_or("cx/gpt-6-luna".into());
 
+    let mut pesan = vec![json!({ "role": "system", "content": petunjuk })];
+    pesan.extend_from_slice(lalu);
+    pesan.push(json!({ "role": "user", "content": isi_pengguna }));
+
     let mut percobaan = 0;
     let isi = loop {
         percobaan += 1;
@@ -39,10 +53,7 @@ pub(crate) fn tanya_model(petunjuk: &str, isi_pesan: &str, gambar: Option<&str>)
             .json(&json!({
                 "model": model,
                 "stream": false,
-                "messages": [
-                    { "role": "system", "content": petunjuk },
-                    { "role": "user", "content": isi_pengguna }
-                ]
+                "messages": pesan
             }))
             .send()?
             .text()?;

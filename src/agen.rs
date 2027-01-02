@@ -3,7 +3,7 @@
 use crate::{berkas, kursor};
 use crate::{
     jalur_cepat::*, jendela::*, layanan::*, layar::*, mata::*, model::*, notepad::*, petunjuk::*,
-    sistem::*, tutup::*, word::*, Hasil,
+    sistem::*, terminal::*, tutup::*, word::*, Hasil,
 };
 use serde_json::{json, Value};
 use std::{
@@ -55,6 +55,9 @@ pub(crate) fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
     let mut jendela: Option<UIElement> = None;
     let mut sudah_dibuka: Vec<String> = Vec::new();
     let mut riwayat: Vec<String> = Vec::new();
+    // Percakapan dengan model selama tugas ini, dan hasil aksi yang belum dikirim.
+    let mut giliran: Vec<Value> = Vec::new();
+    let mut hasil_lalu = format!("Tugas: {tugas}");
 
     let mut gagal = 0;
     let mut sebelumnya: Vec<String> = Vec::new();
@@ -105,16 +108,23 @@ pub(crate) fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                 kursor::pikir();
                 // Model kadang salah menulis JSON; minta sekali lagi sebelum menyerah.
                 let data = gambar.as_ref().map(|f| f.data.as_str());
-                match tanya_model(PETUNJUK, &pesan, data) {
+                match tanya_model_riwayat(PETUNJUK, &giliran, &pesan, data) {
                     Ok(aksi) => aksi,
                     Err(e) => {
                         println!("Jawaban model rusak, mencoba lagi... ({e})");
-                        tanya_model(PETUNJUK, &pesan, data)?
+                        tanya_model_riwayat(PETUNJUK, &giliran, &pesan, data)?
                     }
                 }
             }
         };
         let lama_model = mulai_model.elapsed().as_millis();
+        // Disimpan ringkas (tanpa daftar elemen) supaya token tidak membengkak.
+        giliran.push(json!({ "role": "user", "content": hasil_lalu.clone() }));
+        giliran.push(json!({ "role": "assistant", "content": aksi.to_string() }));
+        if giliran.len() > 24 {
+            giliran.drain(..2);
+        }
+        let mut keluaran = String::from("berhasil dijalankan");
         // Klik berdasarkan nama diterjemahkan ke nomor pada daftar saat ini.
         if matches!(aksi["aksi"].as_str(), Some("klik" | "klik_urut")) {
             let cari = |n: &Value| json!(nomor_dari_nama(&sebelumnya, n.as_str().unwrap_or("")));
@@ -146,18 +156,6 @@ pub(crate) fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
             nomor.checked_sub(1).and_then(|i| elemen.get(i))
         };
 
-        // Aksi jendela atau pencarian yang persis sama tidak perlu diulang.
-        let diulang = matches!(
-            aksi["aksi"].as_str(),
-            Some("jendela" | "cari" | "split" | "pindah_tab" | "berkas")
-        ) && riwayat.contains(&aksi.to_string());
-        if diulang {
-            println!("Selesai.");
-            sesi.obrolan
-                .push(format!("Pengguna: {tugas}\nAxon: selesai"));
-            return Ok(());
-        }
-
         let teks_aksi = aksi.to_string();
         if matches!(aksi["aksi"].as_str(), Some("klik" | "klik_urut"))
             && riwayat
@@ -174,6 +172,28 @@ pub(crate) fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
         // true berarti tugas selesai atau dibatalkan.
         let mulai_aksi = Instant::now();
         let hasil: Hasil<bool> = (|| {
+            // Aksi yang sama persis tidak dijalankan dua kali; model diberi tahu.
+            if matches!(
+                aksi["aksi"].as_str(),
+                Some(
+                    "jendela"
+                        | "cari"
+                        | "split"
+                        | "susun"
+                        | "pindah_tab"
+                        | "berkas"
+                        | "tanya"
+                        | "tulis_word"
+                        | "simpan_word"
+                        | "gambar_word"
+                        | "buka_banyak"
+                        | "tutup_semua"
+                        | "tutup_banyak"
+                )
+            ) && riwayat.contains(&aksi.to_string())
+            {
+                return Err("Aksi itu sudah berhasil dijalankan. Lanjutkan ke langkah berikutnya atau \"selesai\".".into());
+            }
             sesi.membuka |= matches!(
                 aksi["aksi"].as_str(),
                 Some("buka" | "cari" | "berkas" | "tulis_word" | "tanya")
@@ -212,10 +232,10 @@ pub(crate) fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                     if !gagal_buka.is_empty() {
                         println!("Gagal dibuka: {}", gagal_buka.join("; "));
                         catat(&format!("GAGAL: {}", gagal_buka.join("; ")));
+                        keluaran = format!("sebagian gagal dibuka: {}", gagal_buka.join("; "));
                     }
                     sesi.obrolan
                         .push(format!("Pengguna: {tugas}\nAxon: {aksi}"));
-                    return Ok(true);
                 }
                 Some("buka") => {
                     let app = aksi["app"].as_str().unwrap_or("");
@@ -262,8 +282,6 @@ pub(crate) fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                     sesi.susunan = Some(("2sama".into(), vec![kiri.into(), kanan.into()]));
                     sesi.obrolan
                         .push(format!("Pengguna: {tugas}\nAxon: split {kiri} dan {kanan}"));
-                    println!("Selesai.");
-                    return Ok(true);
                 }
                 Some("lihat") => {
                     let app = aksi["app"].as_str().unwrap_or("").to_lowercase();
@@ -304,7 +322,6 @@ pub(crate) fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                     }
                     let aturan = aturan_dari_tugas(tugas);
                     tutup_semua(&auto, &terminal, &kecuali, &hanya, aturan)?;
-                    return Ok(true);
                 }
                 Some("berkas") => {
                     let diminta = ["buat", "bikin", "baut"]
@@ -327,6 +344,7 @@ pub(crate) fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                     }
                     let hasil = berkas::jalankan(&aksi)?;
                     riwayat.push(format!("Hasil: {hasil}"));
+                    keluaran = hasil.to_string();
                     if aksi["op"] == "buka_vscode" {
                         sesi.sasaran = hasil.rsplit('\\').next().map(String::from);
                     }
@@ -346,17 +364,18 @@ pub(crate) fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                 Some("tanya") => {
                     let teks = aksi["teks"].as_str().unwrap_or("");
                     tanya_layanan(aksi["layanan"].as_str().unwrap_or(""), teks)?;
-                    return Ok(true);
                 }
                 Some(
                     "tombol_word" | "simpan_word" | "atur_word" | "gambar_word" | "tulis_word",
                 ) => {
                     aksi_word(&auto, &terminal, &aksi, tugas, sesi)?;
-                    return Ok(true);
+                    // Gagal menyimpan: berhenti, jangan dicoba manual.
+                    if sesi.laporan.starts_with("GAGAL") {
+                        return Ok(true);
+                    }
                 }
                 Some("tutup_banyak") => {
                     tutup_banyak(&auto, aksi["setelah"].as_str().unwrap_or(""))?;
-                    return Ok(true);
                 }
                 Some("pindah_tab") => {
                     pindah_tab(&auto, aksi["nama"].as_str().unwrap_or(""))?;
@@ -393,8 +412,19 @@ pub(crate) fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                         nama.join(", ")
                     ));
                     sesi.susunan = Some((jenis, nama));
-                    println!("Selesai.");
-                    return Ok(true);
+                }
+                Some("terminal") => {
+                    let Some(teks) = jalankan_terminal(
+                        aksi["perintah"].as_str().unwrap_or(""),
+                        aksi["folder"].as_str().unwrap_or(""),
+                    )?
+                    else {
+                        println!("Dibatalkan.");
+                        sesi.laporan = "GAGAL: dibatalkan pengguna".into();
+                        return Ok(true);
+                    };
+                    println!("{teks}");
+                    keluaran = teks;
                 }
                 Some("jendela") => {
                     let app = aksi["app"].as_str().unwrap_or("");
@@ -568,6 +598,7 @@ pub(crate) fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
             Ok(false) => {
                 gagal = 0;
                 riwayat.push(aksi.to_string());
+                hasil_lalu = format!("Hasil aksi: {keluaran}");
             }
             Err(e) => {
                 gagal += 1;
@@ -582,6 +613,7 @@ pub(crate) fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                     return Err("Tiga kali gagal berturut-turut, berhenti.".into());
                 }
                 riwayat.push(format!("{aksi} -> GAGAL: {e}"));
+                hasil_lalu = format!("Hasil aksi: GAGAL: {e}");
             }
         }
         thread::sleep(Duration::from_millis(500));
@@ -619,7 +651,7 @@ fn klik_elemen(jendela: Option<&UIElement>, target: &UIElement, label: &str) -> 
     Ok(true)
 }
 
-// Semua aksi Word. Tiap aksi ini langsung mengakhiri tugas.
+// Semua aksi Word.
 fn aksi_word(
     auto: &UIAutomation,
     terminal: &UIElement,
