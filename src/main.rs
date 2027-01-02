@@ -11,6 +11,7 @@ mod luncur;
 mod mata;
 mod model;
 mod notepad;
+mod office;
 mod petunjuk;
 mod rencana;
 mod sistem;

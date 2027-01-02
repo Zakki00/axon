@@ -118,7 +118,43 @@ pub(crate) fn baca_baris() -> Hasil<String> {
     Ok(jawab.trim().to_string())
 }
 
+// AXON_MODE=penuh: semua jendela boleh dibaca, dan konfirmasi hanya untuk hapus atau bayar.
+pub(crate) fn mode_penuh() -> bool {
+    std::env::var("AXON_MODE").is_ok_and(|m| m.eq_ignore_ascii_case("penuh"))
+}
+
+// Dicocokkan per kata, jadi "format-table" atau "model" tidak ikut terjaring.
+pub(crate) fn hapus_atau_bayar(teks: &str) -> bool {
+    const KATA: [&str; 19] = [
+        "remove-item",
+        "rm",
+        "ri",
+        "del",
+        "erase",
+        "rmdir",
+        "rd",
+        "clear-recyclebin",
+        "format-volume",
+        "delete",
+        "hapus",
+        "pay",
+        "bayar",
+        "buy",
+        "beli",
+        "checkout",
+        "transfer",
+        "purchase",
+        "clean",
+    ];
+    teks.to_lowercase()
+        .split(|c: char| !(c.is_alphanumeric() || c == '-'))
+        .any(|kata| KATA.contains(&kata))
+}
+
 pub(crate) fn setuju(label: &str) -> Hasil<bool> {
+    if mode_penuh() && !hapus_atau_bayar(label) {
+        return Ok(true);
+    }
     let kecil = label.to_lowercase();
     if !KATA_BERISIKO.iter().any(|kata| kecil.contains(kata)) {
         return Ok(true);

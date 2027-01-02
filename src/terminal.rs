@@ -28,12 +28,17 @@ pub(crate) fn jalankan_terminal(perintah: &str, folder: &str) -> Hasil<Option<St
         return Ok(None);
     }
 
+    powershell(perintah, folder).map(Some)
+}
+
+// Menjalankan skrip tanpa bertanya; pemanggil yang mengurus persetujuan.
+pub(crate) fn powershell(skrip: &str, folder: &str) -> Hasil<String> {
     let mut proses = Command::new("powershell");
     proses
         .args(["-NoProfile", "-NonInteractive", "-Command"])
-        .arg(format!(
-            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; {perintah}"
-        ))
+        // Skrip dikirim lewat variabel lingkungan supaya tanda kutipnya tidak rusak.
+        .arg("[Console]::OutputEncoding=[Text.Encoding]::UTF8; & ([ScriptBlock]::Create($env:AXON_SKRIP))")
+        .env("AXON_SKRIP", skrip)
         // Git tidak boleh diam menunggu kata sandi.
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
@@ -63,11 +68,11 @@ pub(crate) fn jalankan_terminal(perintah: &str, folder: &str) -> Hasil<Option<St
     );
     let teks = potong(teks.trim());
     if hasil.status.success() {
-        Ok(Some(if teks.is_empty() {
+        Ok(if teks.is_empty() {
             "(selesai tanpa keluaran)".into()
         } else {
             teks
-        }))
+        })
     } else {
         Err(format!("Perintah gagal ({}): {teks}", hasil.status).into())
     }

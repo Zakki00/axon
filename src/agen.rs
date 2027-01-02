@@ -2,8 +2,8 @@
 
 use crate::{berkas, kursor};
 use crate::{
-    jalur_cepat::*, jendela::*, layanan::*, layar::*, mata::*, model::*, notepad::*, petunjuk::*,
-    sistem::*, terminal::*, tutup::*, word::*, Hasil,
+    jalur_cepat::*, jendela::*, layanan::*, layar::*, mata::*, model::*, notepad::*, office::*,
+    petunjuk::*, sistem::*, terminal::*, tutup::*, word::*, Hasil,
 };
 use serde_json::{json, Value};
 use std::{
@@ -176,11 +176,9 @@ pub(crate) fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
             if matches!(
                 aksi["aksi"].as_str(),
                 Some(
-                    "jendela"
-                        | "cari"
+                    "cari"
                         | "split"
                         | "susun"
-                        | "pindah_tab"
                         | "berkas"
                         | "tanya"
                         | "tulis_word"
@@ -417,6 +415,22 @@ pub(crate) fn kerjakan(tugas: &str, sesi: &mut Sesi) -> Hasil<()> {
                     let Some(teks) = jalankan_terminal(
                         aksi["perintah"].as_str().unwrap_or(""),
                         aksi["folder"].as_str().unwrap_or(""),
+                    )?
+                    else {
+                        println!("Dibatalkan.");
+                        sesi.laporan = "GAGAL: dibatalkan pengguna".into();
+                        return Ok(true);
+                    };
+                    println!("{teks}");
+                    keluaran = teks;
+                }
+                Some("panduan") => {
+                    keluaran = panduan(aksi["app"].as_str().unwrap_or(""))?;
+                }
+                Some("office") => {
+                    let Some(teks) = jalankan_office(
+                        aksi["app"].as_str().unwrap_or(""),
+                        aksi["skrip"].as_str().unwrap_or(""),
                     )?
                     else {
                         println!("Dibatalkan.");

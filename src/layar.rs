@@ -73,6 +73,9 @@ pub(crate) fn boleh_dibaca(jendela: &UIElement, terminal: &UIElement) -> bool {
             return false;
         }
     }
+    if mode_penuh() {
+        return true;
+    }
     // Judul yang gagal dibaca dianggap tidak boleh.
     let Ok(judul) = jendela.get_name() else {
         return false;
@@ -222,6 +225,9 @@ pub(crate) fn perubahan(lama: &[String], baru: &[String]) -> String {
 }
 
 pub(crate) fn tanya_ya(apa: &str) -> Hasil<bool> {
+    if mode_penuh() && !hapus_atau_bayar(apa) {
+        return Ok(true);
+    }
     print!("Aksi berisiko: {apa}. Lanjut? (y/n) ");
     Ok(baca_baris()?.eq_ignore_ascii_case("y"))
 }
